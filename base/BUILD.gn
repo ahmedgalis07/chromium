@@ -1165,6 +1165,7 @@ _base = {
   deps = [
     ":base64_rust_shim",
     ":check_version_internal",
+    ":string_number_conversions_rust",
     "//base/third_party/cityhash",
     "//base/third_party/cityhash_v103",
     "//base/third_party/superfasthash",
@@ -1211,7 +1212,6 @@ _base = {
     "//base/allocator/partition_allocator:raw_ptr",
     "//base/logging:log_severity",
     "//base/numerics",
-    "//base/third_party/double_conversion",
     "//base/third_party/icu",
     "//build:blink_buildflags",
     "//build:chromecast_buildflags",
@@ -2852,6 +2852,23 @@ rust_static_library("base64_rust_shim") {
   sources = [ "base64_rust_shim.rs" ]
   cxx_bindings = [ "base64_rust_shim.rs" ]
   deps = [ "//third_party/rust/base64/v0_23:lib" ]
+}
+
+# Rust implementation of strings/string_number_conversions.h. The logic is in
+# string_number_conversions_core.rs, which has no FFI dependencies;
+# string_number_conversions_rust.rs is the cxx bridge. This replaces base's use
+# of //base/third_party/double_conversion.
+rust_static_library("string_number_conversions_rust") {
+  visibility = [ ":base" ]
+  allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
+  crate_root = "strings/string_number_conversions_rust.rs"
+  sources = [
+    "strings/string_number_conversions_core.rs",
+    "strings/string_number_conversions_rust.rs",
+  ]
+  cxx_bindings = [ "strings/string_number_conversions_rust.rs" ]
+  deps = [ "//third_party/rust/ryu/v1:lib" ]
+  build_native_rust_unit_tests = true
 }
 
 if (is_android) {
