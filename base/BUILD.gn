@@ -2855,19 +2855,27 @@ rust_static_library("base64_rust_shim") {
   deps = [ "//third_party/rust/base64/v0_23:lib" ]
 }
 
-# Rust implementation of the URL and HTML escaping in strings/escape.h. The
-# logic is in escape_core.rs, which has no FFI dependencies; escape_rust.rs is
-# the cxx bridge.
+# Rust implementation of the URL and HTML escaping in strings/escape.h.
+# escape_core has no FFI dependencies, so other Rust code (such as
+# //net's Content-Disposition parser) can use it directly; escape_rust is the
+# cxx bridge that strings/escape.cc calls.
+rust_static_library("escape_core") {
+  visibility = [
+    ":escape_rust",
+    "//net:*",
+  ]
+  crate_root = "strings/escape_core.rs"
+  sources = [ "strings/escape_core.rs" ]
+  build_native_rust_unit_tests = true
+}
+
 rust_static_library("escape_rust") {
   visibility = [ ":base" ]
   allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
   crate_root = "strings/escape_rust.rs"
-  sources = [
-    "strings/escape_core.rs",
-    "strings/escape_rust.rs",
-  ]
+  sources = [ "strings/escape_rust.rs" ]
   cxx_bindings = [ "strings/escape_rust.rs" ]
-  build_native_rust_unit_tests = true
+  deps = [ ":escape_core" ]
 }
 
 if (is_android) {

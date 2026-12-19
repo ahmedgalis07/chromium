@@ -91,11 +91,11 @@ class NET_EXPORT HttpContentDisposition {
   int parse_result_flags() const { return parse_result_flags_; }
 
  private:
-  void Parse(std::string_view header, const std::string& referrer_charset);
-
-  // Parses the content disposition type, if present, and sets `type_`. Returns
-  // `header` with the content disposition type removed.
-  std::string_view ConsumeDispositionType(std::string_view header);
+  // Parses `header` with the Rust parser. With `first_value_only`, only the
+  // part before the first unquoted comma is parsed.
+  void Parse(std::string_view header,
+             const std::string& referrer_charset,
+             bool first_value_only);
 
   Type type_ = INLINE;
   std::string filename_;
