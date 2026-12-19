@@ -6,82 +6,105 @@
 
 #include <stddef.h>
 
+#include <array>
 #include <string_view>
 
-#include "base/logging.h"
+#include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/strings/string_split_internal.h"
-#include "base/strings/string_util.h"
+#include "base/strings/string_split_rust.rs.h"
+#include "third_party/rust/cxx/v1/cxx.h"
+
+// The splitting itself is implemented in Rust, in string_split_core.rs, and
+// exposed through the cxx bridge in string_split_rust.rs. This file adapts the
+// C++ API to it. Rust reports pieces as offsets into the input, so every
+// `std::string_view` result points into the caller's buffer as before.
 
 namespace base {
 
 namespace {
 
+namespace rs = internal::rust_split;
+
+rust::Slice<const uint8_t> ToRustSlice(std::string_view text) {
+  return SpanToRustSlice(as_byte_span(text));
+}
+
+rust::Slice<const uint16_t> ToRustSlice(std::u16string_view text) {
+  // SAFETY: char16_t and uint16_t have the same size and representation.
+  return rust::Slice<const uint16_t>(
+      reinterpret_cast<const uint16_t*>(text.data()), text.size());
+}
+
+rust::Slice<size_t> ToRustSlice(span<size_t> out) {
+  return rust::Slice<size_t>(out.data(), out.size());
+}
+
 // Helper for the various *SplitStringOnce implementations. When returning a
 // pair of `std::string_view`, does not include the character at `position`.
 std::optional<std::pair<std::string_view, std::string_view>>
 SplitStringAtExclusive(std::string_view input, size_t position) {
-  if (position == std::string_view::npos) {
+  if (position == internal::kSplitDone) {
     return std::nullopt;
   }
 
   return std::pair(input.substr(0, position), input.substr(position + 1));
 }
 
-bool AppendStringViewKeyValue(std::string_view input,
-                              char delimiter,
-                              StringViewPairs* result) {
-  // Always append a new item regardless of success (it might be empty). The
-  // below code will copy the strings directly into the result pair.
-  result->resize(result->size() + 1);
-  auto& result_pair = result->back();
-
-  // Find the delimiter.
-  size_t end_key_pos = input.find_first_of(delimiter);
-  if (end_key_pos == std::string::npos) {
-    DVLOG(1) << "cannot find delimiter in: " << input;
-    return false;  // No delimiter.
-  }
-  result_pair.first = input.substr(0, end_key_pos);
-
-  // Find the value string.
-  std::string_view remains =
-      input.substr(end_key_pos, input.size() - end_key_pos);
-  size_t begin_value_pos = remains.find_first_not_of(delimiter);
-  if (begin_value_pos == std::string_view::npos) {
-    DVLOG(1) << "cannot parse value from input: " << input;
-    return false;  // No value.
-  }
-
-  result_pair.second =
-      remains.substr(begin_value_pos, remains.size() - begin_value_pos);
-
-  return true;
-}
-
 }  // namespace
 
+namespace internal {
+
+size_t SplitChunk(std::string_view input,
+                  std::string_view delimiter,
+                  bool substr,
+                  bool trim,
+                  bool nonempty,
+                  size_t& cursor,
+                  span<size_t> out) {
+  return (substr ? rs::split_substr8 : rs::split_any8)(
+      ToRustSlice(input), ToRustSlice(delimiter), trim, nonempty, cursor,
+      ToRustSlice(out));
+}
+
+size_t SplitChunk(std::u16string_view input,
+                  std::u16string_view delimiter,
+                  bool substr,
+                  bool trim,
+                  bool nonempty,
+                  size_t& cursor,
+                  span<size_t> out) {
+  return (substr ? rs::split_substr16 : rs::split_any16)(
+      ToRustSlice(input), ToRustSlice(delimiter), trim, nonempty, cursor,
+      ToRustSlice(out));
+}
+
+}  // namespace internal
+
 std::optional<std::pair<std::string_view, std::string_view>> SplitStringOnce(
     std::string_view input,
     char separator) {
-  return SplitStringAtExclusive(input, input.find(separator));
+  return SplitStringOnce(input, std::string_view(&separator, 1));
 }
 
 std::optional<std::pair<std::string_view, std::string_view>> SplitStringOnce(
     std::string_view input,
     std::string_view separators) {
-  return SplitStringAtExclusive(input, input.find_first_of(separators));
+  return SplitStringAtExclusive(
+      input, rs::find_first_of(ToRustSlice(input), ToRustSlice(separators)));
 }
 
 std::optional<std::pair<std::string_view, std::string_view>> RSplitStringOnce(
     std::string_view input,
     char separator) {
-  return SplitStringAtExclusive(input, input.rfind(separator));
+  return RSplitStringOnce(input, std::string_view(&separator, 1));
 }
 
 std::optional<std::pair<std::string_view, std::string_view>> RSplitStringOnce(
     std::string_view input,
     std::string_view separators) {
-  return SplitStringAtExclusive(input, input.find_last_of(separators));
+  return SplitStringAtExclusive(
+      input, rs::find_last_of(ToRustSlice(input), ToRustSlice(separators)));
 }
 
 bool SplitStringIntoKeyValuePairs(std::string_view input,
@@ -102,25 +125,52 @@ bool SplitStringIntoKeyValueViewPairs(std::string_view input,
       std::string_view(&key_value_pair_delimiter, 1), key_value_pairs);
 }
 
+namespace {
+
+// Calls `add(key, value)` for each pair and returns whether every pair had
+// both a key delimiter and a value.
+template <typename AddPair>
+bool ForEachKeyValuePair(std::string_view input,
+                         char key_value_delimiter,
+                         std::string_view key_value_pair_delimiter,
+                         AddPair add) {
+  constexpr size_t kPairs = internal::kSplitChunk / 2;
+  std::array<size_t, 4 * kPairs> ranges;
+  size_t cursor = 0;
+  bool success = true;
+  const auto rust_input = ToRustSlice(input);
+  const auto rust_delimiter = ToRustSlice(key_value_pair_delimiter);
+  while (cursor != internal::kSplitDone) {
+    const size_t n = rs::split_key_value_pairs(
+        rust_input, static_cast<uint8_t>(key_value_delimiter), rust_delimiter,
+        cursor, success, ToRustSlice(ranges));
+    if (n == 0) {
+      break;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const size_t key = ranges[4 * i], key_end = ranges[4 * i + 1];
+      const size_t value = ranges[4 * i + 2], value_end = ranges[4 * i + 3];
+      add(input.substr(key, key_end - key),
+          input.substr(value, value_end - value));
+    }
+  }
+  return success;
+}
+
+}  // namespace
+
 bool SplitStringIntoKeyValuePairsUsingSubstr(
     std::string_view input,
     char key_value_delimiter,
     std::string_view key_value_pair_delimiter,
     StringPairs* key_value_pairs) {
-  StringViewPairs key_value_view_pairs;
-  bool success = SplitStringIntoKeyValueViewPairsUsingSubstr(
-      input, key_value_delimiter, key_value_pair_delimiter,
-      &key_value_view_pairs);
-
-  // Copy key_value_view_pairs regardless of success to allow for pairs without
-  // associated value or key.
+  // Builds the strings directly, without an intermediate vector of views.
   key_value_pairs->clear();
-  key_value_pairs->reserve(key_value_view_pairs.size());
-  for (const auto& [key, value] : key_value_view_pairs) {
-    key_value_pairs->emplace_back(std::string(key), std::string(value));
-  }
-
-  return success;
+  return ForEachKeyValuePair(input, key_value_delimiter,
+                             key_value_pair_delimiter,
+                             [&](std::string_view key, std::string_view value) {
+                               key_value_pairs->emplace_back(key, value);
+                             });
 }
 
 bool SplitStringIntoKeyValueViewPairsUsingSubstr(
@@ -129,20 +179,11 @@ bool SplitStringIntoKeyValueViewPairsUsingSubstr(
     std::string_view key_value_pair_delimiter,
     StringViewPairs* key_value_pairs) {
   key_value_pairs->clear();
-
-  std::vector<std::string_view> pairs = SplitStringPieceUsingSubstr(
-      input, key_value_pair_delimiter, TRIM_WHITESPACE, SPLIT_WANT_NONEMPTY);
-  key_value_pairs->reserve(pairs.size());
-
-  bool success = true;
-  for (std::string_view pair : pairs) {
-    if (!AppendStringViewKeyValue(pair, key_value_delimiter, key_value_pairs)) {
-      // Don't return here, to allow for pairs without associated
-      // value or key; just record that the split failed.
-      success = false;
-    }
-  }
-  return success;
+  return ForEachKeyValuePair(input, key_value_delimiter,
+                             key_value_pair_delimiter,
+                             [&](std::string_view key, std::string_view value) {
+                               key_value_pairs->emplace_back(key, value);
+                             });
 }
 
 }  // namespace base
