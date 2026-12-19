@@ -113,9 +113,6 @@ class BASE_EXPORT JSONWriter {
                        size_t indent_depth,
                        size_t max_depth);
 
-  // Adds space to json_string_ for the indent level.
-  void IndentLine(size_t depth);
-
   bool omit_binary_values_;
   bool omit_double_type_preservation_;
   bool pretty_print_;
