@@ -224,6 +224,21 @@ rust_static_library("http_chunked_decoder_rust") {
   deps = [ "//base:safe_conversions" ]
 }
 
+# Rust implementation of data: URL parsing behind base/data_url.h. The logic
+# is in data_url_core.rs, which has no FFI dependencies; data_url_rust.rs is
+# the cxx bridge.
+rust_static_library("data_url_rust") {
+  crate_root = "base/data_url_rust.rs"
+  sources = [
+    "base/data_url_core.rs",
+    "base/data_url_rust.rs",
+  ]
+  cxx_bindings = [ "base/data_url_rust.rs" ]
+  visibility = [ ":*" ]
+  allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
+  build_native_rust_unit_tests = true
+}
+
 if (!disable_brotli_filter) {
   # The decoder of `features::kRustBrotliInNet`: the `brotli-decompressor`
   # crate behind a non-generic type, which C++ calls through Crubit.
@@ -1438,6 +1453,7 @@ component("net") {
   }
 
   deps = [
+    ":data_url_rust",
     ":http_chunked_decoder_rust",
     ":net_deps",
     "//components/network_time/time_tracker",
