@@ -2,12 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <optional>
 #include <string_view>
 
-#include "base/compiler_specific.h"
-#include "base/containers/span.h"
 #include "url/url_canon.h"
 #include "url/url_canon_internal.h"
+#include "url/url_canon_rust.rs.h"
+#include "url/url_canon_rust_support.h"
+
+// Query canonicalization escapes in Rust (append_string_of_type() and
+// append_raw_8bit_query() in url_canon_core.rs). Charset conversion, which
+// needs ICU, stays here.
 
 // Query canonicalization in IE
 // ----------------------------
@@ -43,21 +48,12 @@ namespace url {
 
 namespace {
 
-// Appends the given string to the output, escaping characters that do not
-// match the given |type| in SharedCharTypes. This version will accept 8 or 16
-// bit characters, but assumes that they have only 7-bit values. It also assumes
-// that all UTF-8 values are correct, so doesn't bother checking
-template <typename CHAR>
-void AppendRaw8BitQueryString(std::basic_string_view<CHAR> source,
-                              CanonOutput* output) {
-  for (const CHAR& c : source) {
-    unsigned char uc = static_cast<unsigned char>(c);
-    if (!IsQueryChar(uc)) {
-      AppendEscapedChar(uc, output);
-    } else {  // Doesn't need escaping.
-      output->push_back(static_cast<char>(uc));
-    }
-  }
+// Appends the output of a charset converter, escaping as needed.
+void AppendRaw8BitQueryString(std::string_view source, CanonOutput* output) {
+  canon_rust::AppendWithRust(
+      *output, source.size(), [&](rust::Slice<uint8_t> out) {
+        return canon_rust::raw_8bit_query(canon_rust::ToRust(source), out);
+      });
 }
 
 // Runs the converter on the given UTF-8 input. Since the converter expects

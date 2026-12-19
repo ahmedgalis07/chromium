@@ -2,190 +2,92 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <array>
+// Canonicalizers for random bits that aren't big enough for their own files.
+//
+// The work is done in Rust (url_canon_core.rs); this file adapts it to the
+// C++ API.
+
+#include <optional>
 #include <string_view>
 
-// Canonicalizers for random bits that aren't big enough for their own files.
-
-#include <string.h>
-
-#include "base/strings/span_printf.h"
-#include "base/strings/string_util.h"
 #include "url/third_party/mozilla/url_parse.h"
 #include "url/url_canon.h"
 #include "url/url_canon_internal.h"
+#include "url/url_canon_rust.rs.h"
+#include "url/url_canon_rust_support.h"
 
 namespace url {
 
 namespace {
 
-// Returns true if the given character should be removed from the middle of a
-// URL.
-inline bool IsRemovableURLWhitespace(int ch) {
-  return ch == '\r' || ch == '\n' || ch == '\t';
-}
-
-// Backend for RemoveURLWhitespace (see declaration in url_canon.h).
-// It sucks that we have to do this, since this takes about 13% of the total URL
-// canonicalization time.
 template <typename CHAR>
 std::basic_string_view<CHAR> DoRemoveUrlWhitespace(
     std::basic_string_view<CHAR> input,
     CanonOutputT<CHAR>* buffer,
     bool* potentially_dangling_markup) {
-  // Fast verification that there's nothing that needs removal. This is the 99%
-  // case, so we want it to be fast and don't care about impacting the speed
-  // when we do find whitespace.
-  bool found_whitespace = false;
-  if (sizeof(CHAR) == 1 && input.length() >= kMinimumLengthForSIMD) {
-    // For large strings, memchr is much faster than any scalar code we can
-    // write, even if we need to run it three times. (If this turns out to still
-    // be a bottleneck, we could write our own vector code, but given that
-    // memchr is so fast, it's unlikely to be relevant.)
-    const CHAR* data = input.data();
-    size_t input_len = input.length();
-    // SAFETY: `data` and `input_len` are taken from a single string_view.
-    found_whitespace =
-        UNSAFE_BUFFERS(memchr(data, '\n', input_len) != nullptr ||
-                       memchr(data, '\r', input_len) != nullptr ||
-                       memchr(data, '\t', input_len) != nullptr);
+  // Removing characters never makes the input longer.
+  const size_t begin = buffer->length();
+  buffer->ReserveSizeIfNeeded(begin + input.size());
+  base::span<CHAR> tail = buffer->Span().subspan(begin);
+  canon_rust::WhitespaceResult result;
+  if constexpr (sizeof(CHAR) == 1) {
+    result = canon_rust::whitespace8(
+        canon_rust::ToRust(input),
+        rust::Slice<uint8_t>(reinterpret_cast<uint8_t*>(tail.data()),
+                             tail.size()));
   } else {
-    for (const CHAR ch : input) {
-      if (!IsRemovableURLWhitespace(ch)) {
-        continue;
-      }
-      found_whitespace = true;
-      break;
-    }
+    result = canon_rust::whitespace16(
+        canon_rust::ToRust(input),
+        rust::Slice<uint16_t>(reinterpret_cast<uint16_t*>(tail.data()),
+                              tail.size()));
   }
-
-  if (!found_whitespace) {
-    // Didn't find any whitespace, we don't need to do anything. We can just
-    // return the input as the output.
-    return input;
-  }
-
-  // Skip whitespace removal for `data:` URLs. The scheme is matched
-  // ASCII-case-insensitively and after stepping over any leading removable
-  // whitespace, so that the result is the same regardless of how the scheme
-  // is spelled.
-  size_t scheme_start = 0;
-  while (scheme_start < input.length() &&
-         IsRemovableURLWhitespace(input[scheme_start])) {
-    ++scheme_start;
-  }
-  std::basic_string_view<CHAR> trimmed = input.substr(scheme_start);
-  if (trimmed.length() > 5 &&
-      base::EqualsCaseInsensitiveASCII(trimmed.substr(0, 5), "data:")) {
-    return trimmed;
-  }
-
-  // Remove the whitespace into the new buffer and return it.
-  for (const CHAR ch : input) {
-    if (!IsRemovableURLWhitespace(ch)) {
-      if (potentially_dangling_markup && ch == 0x3C) {
+  switch (result.kind) {
+    case 0:
+      // Fast path: no tabs or newlines, so there is nothing to remove.
+      return input;
+    case 1:
+      // Leading whitespace is trimmed from "data:" URLs, but the rest is kept
+      // because its tabs and newlines may be part of the data.
+      return input.substr(result.value);
+    default:
+      if (potentially_dangling_markup && result.potentially_dangling_markup) {
         *potentially_dangling_markup = true;
       }
-      buffer->push_back(ch);
-    }
+      buffer->set_length(begin + result.value);
+      return buffer->view();
   }
-  return buffer->view();
 }
 
-// Contains the canonical version of each possible input letter in the scheme
-// (basically, lower-cased). The corresponding entry will be 0 if the letter
-// is not allowed in a scheme.
-// clang-format off
-const std::array<char, 0x80> kSchemeCanonical = {
-// 00-1f: all are invalid
-     0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-     0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-//  ' '   !    "    #    $    %    &    '    (    )    *    +    ,    -    .    /
-     0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,  '+',  0,  '-', '.',  0,
-//   0    1    2    3    4    5    6    7    8    9    :    ;    <    =    >    ?
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',  0 ,  0 ,  0 ,  0 ,  0 ,  0 ,
-//   @    A    B    C    D    E    F    G    H    I    J    K    L    M    N    O
-     0 , 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
-//   P    Q    R    S    T    U    V    W    X    Y    Z    [    \    ]    ^    _
-    'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',  0,   0 ,  0,   0 ,  0,
-//   `    a    b    c    d    e    f    g    h    i    j    k    l    m    n    o
-     0 , 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
-//   p    q    r    s    t    u    v    w    x    y    z    {    |    }    ~
-    'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',  0 ,  0 ,  0 ,  0 ,  0 };
-// clang-format on
-
-// This could be a table lookup as well by setting the high bit for each
-// valid character, but it's only called once per URL, and it makes the lookup
-// table easier to read not having extra stuff in it.
-inline bool IsSchemeFirstChar(unsigned char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-template <typename CHAR, typename UCHAR>
+template <typename CHAR>
 bool DoScheme(std::optional<std::basic_string_view<CHAR>> input,
               CanonOutput* output,
               Component* out_scheme) {
-  if (!input.has_value() || input->empty()) {
-    // Scheme is unspecified or empty, convert to empty by appending a colon.
-    *out_scheme = Component(output->length(), 0);
-    output->push_back(':');
-    return false;
-  }
-
-  auto input_value = input.value();
-
-  // The output scheme starts from the current position.
+  const std::basic_string_view<CHAR> scheme =
+      input.value_or(std::basic_string_view<CHAR>());
+  const auto rust_input = canon_rust::ToRust(scheme);
   out_scheme->begin = output->length();
-
-  // Danger: it's important that this code does not strip any characters;
-  // it only emits the canonical version (be it valid or escaped) for each
-  // of the input characters. Stripping would put it out of sync with
-  // FindAndCompareScheme, which could cause some security checks on
-  // schemes to be incorrect.
   bool success = true;
-  for (size_t i = 0; i < input_value.length(); i++) {
-    UCHAR ch = static_cast<UCHAR>(input_value[i]);
-    char replacement = 0;
-    if (ch < 0x80) {
-      if (i == 0) {
-        // Need to do a special check for the first letter of the scheme.
-        if (IsSchemeFirstChar(static_cast<unsigned char>(ch)))
-          replacement = kSchemeCanonical[ch];
-      } else {
-        replacement = kSchemeCanonical[ch];
-      }
-    }
-
-    if (replacement) {
-      output->push_back(replacement);
-    } else if (ch == '%') {
-      // Canonicalizing the scheme multiple times should lead to the same
-      // result. Since invalid characters will be escaped, we need to preserve
-      // the percent to avoid multiple escaping. The scheme will be invalid.
-      success = false;
-      output->push_back('%');
-    } else {
-      // Invalid character, store it but mark this scheme as invalid.
-      success = false;
-
-      // This will escape the output and also handle encoding issues.
-      // Ignore the return value since we already failed.
-      AppendUtf8EscapedChar(input_value, &i, output);
-    }
-  }
-
-  // The output scheme ends with the the current position, before appending
-  // the colon.
-  out_scheme->len = output->length() - out_scheme->begin;
-  output->push_back(':');
+  // The output is the scheme and a ':'.
+  const size_t written = canon_rust::AppendWithRust(
+      *output, scheme.size() + 1, [&](rust::Slice<uint8_t> out) {
+        canon_rust::CanonResult result;
+        if constexpr (sizeof(CHAR) == 1) {
+          result = canon_rust::scheme8(rust_input, out);
+        } else {
+          result = canon_rust::scheme16(rust_input, out);
+        }
+        success = result.success;
+        return result.len;
+      });
+  out_scheme->len = written - 1;
   return success;
 }
 
-// The username and password components reference ranges in the corresponding
-// *_spec strings. Typically, these specs will be the same (we're
-// canonicalizing a single source string), but may be different when
-// replacing components.
-template <typename CHAR, typename UCHAR>
+// The username and password are escaped with the USERINFO character set.
+//
+// The canonical userinfo is "user:pass@", or "user@" without a password; with
+// neither, it is empty.
+template <typename CHAR>
 bool DoUserInfo(std::optional<std::basic_string_view<CHAR>> username,
                 std::optional<std::basic_string_view<CHAR>> password,
                 CanonOutput* output,
@@ -202,13 +104,11 @@ bool DoUserInfo(std::optional<std::basic_string_view<CHAR>> username,
   // Write the username.
   out_username->begin = output->length();
   if (username.has_value() && !username->empty()) {
-    // This will escape characters not valid for the username.
     AppendStringOfType(username.value(), CHAR_USERINFO, output);
   }
   out_username->len = output->length() - out_username->begin;
 
-  // When there is a password, we need the separator. Note that we strip
-  // empty but specified passwords.
+  // When there is an empty password, we strip it.
   if (password.has_value() && !password->empty()) {
     output->push_back(':');
     out_password->begin = output->length();
@@ -223,7 +123,7 @@ bool DoUserInfo(std::optional<std::basic_string_view<CHAR>> username,
 }
 
 // This function will prepend the colon if there will be a port.
-template <typename CHAR, typename UCHAR>
+template <typename CHAR>
 bool DoPort(std::optional<std::basic_string_view<CHAR>> port_view,
             int default_port_for_scheme,
             CanonOutput* output,
@@ -232,73 +132,27 @@ bool DoPort(std::optional<std::basic_string_view<CHAR>> port_view,
     *out_port = Component();
     return true;  // Leave port empty.
   }
-  int port_num = ParsePort(*port_view, Component(*port_view));
-  if (port_num == PORT_UNSPECIFIED || port_num == default_port_for_scheme) {
+  const auto rust_input = canon_rust::ToRust(*port_view);
+  canon_rust::PortResult result;
+  canon_rust::AppendWithRust(
+      *output, port_view->size() + 1, [&](rust::Slice<uint8_t> out) {
+        if constexpr (sizeof(CHAR) == 1) {
+          result = canon_rust::port8(rust_input, default_port_for_scheme, out);
+        } else {
+          result = canon_rust::port16(rust_input, default_port_for_scheme, out);
+        }
+        return result.len;
+      });
+  if (!result.written) {
     *out_port = Component();
-    return true;  // Leave port empty.
+  } else {
+    // Skip the ':'.
+    *out_port = Component(output->length() - result.len + 1, result.len - 1);
   }
-
-  if (port_num == PORT_INVALID) {
-    // Invalid port: We'll copy the text from the input so the user can see
-    // what the error was, and mark the URL as invalid by returning false.
-    output->push_back(':');
-    out_port->begin = output->length();
-    AppendInvalidNarrowString(*port_view, output);
-    out_port->len = output->length() - out_port->begin;
-    return false;
-  }
-
-  // Convert port number back to an integer. Max port value is 5 digits, and
-  // the Parsed::ExtractPort will have made sure the integer is in range.
-  const int buf_size = 6;
-  std::array<char, buf_size> buf;
-  int port_len = base::SpanPrintf(buf, "%d", port_num);
-
-  // Append the port number to the output, preceded by a colon.
-  output->push_back(':');
-  out_port->begin = output->length();
-  output->Append(std::string_view(buf.data(), port_len));
-  out_port->len = output->length() - out_port->begin;
-  return true;
+  return result.success;
 }
 
-// clang-format off
-//   Percent-escape all characters from the fragment percent-encode set
-//   https://url.spec.whatwg.org/#fragment-percent-encode-set
-const std::array<bool, 0x80> kShouldEscapeCharInFragment = {
-//  Control characters (0x00-0x1F)
-    true,  true,  true,  true,  true,  true,  true,  true,
-    true,  true,  true,  true,  true,  true,  true,  true,
-    true,  true,  true,  true,  true,  true,  true,  true,
-    true,  true,  true,  true,  true,  true,  true,  true,
-//  ' '    !      "      #      $      %      &      '
-    true,  false, true,  false, false, false, false, false,
-//  (      )      *      +      ,      -      .      /
-    false, false, false, false, false, false, false, false,
-//  0      1      2      3      4      5      6      7
-    false, false, false, false, false, false, false, false,
-//  8      9      :      ;      <      =      >      ?
-    false, false, false, false, true,  false, true,  false,
-//  @      A      B      C      D      E      F      G
-    false, false, false, false, false, false, false, false,
-//  H      I      J      K      L      M      N      O
-    false, false, false, false, false, false, false, false,
-//  P      Q      R      S      T      U      V      W
-    false, false, false, false, false, false, false, false,
-//  X      Y      Z      [      \      ]      ^      _
-    false, false, false, false, false, false, false, false,
-//  `      a      b      c      d      e      f      g
-    true,  false, false, false, false, false, false, false,
-//  h      i      j      k      l      m      n      o
-    false, false, false, false, false, false, false, false,
-//  p      q      r      s      t      u      v      w
-    false, false, false, false, false, false, false, false,
-//  x      y      z      {      |      }      ~      DELETE
-    false, false, false, false, false, false, false, true
-};
-// clang-format on
-
-template <typename CHAR, typename UCHAR>
+template <typename CHAR>
 void DoCanonicalizeRef(std::optional<std::basic_string_view<CHAR>> input,
                        CanonOutput* output,
                        Component* out_ref) {
@@ -307,25 +161,19 @@ void DoCanonicalizeRef(std::optional<std::basic_string_view<CHAR>> input,
     *out_ref = Component();
     return;
   }
-  auto input_value = input.value();
 
-  // Append the ref separator. Note that we need to do this even when the ref
-  // is empty but present.
+  // Put the ref separator. Note that we write it even if the ref is empty.
   output->push_back('#');
   out_ref->begin = output->length();
-
-  // Now iterate through all the characters, converting to UTF-8 and validating.
-  for (size_t i = 0; i < input_value.length(); ++i) {
-    UCHAR current_char = static_cast<UCHAR>(input.value()[i]);
-    if (current_char < 0x80) {
-      if (kShouldEscapeCharInFragment[current_char])
-        AppendEscapedChar(static_cast<unsigned char>(input_value[i]), output);
-      else
-        output->push_back(static_cast<char>(input_value[i]));
-    } else {
-      AppendUtf8EscapedChar(input_value, &i, output);
-    }
-  }
+  const auto rust_input = canon_rust::ToRust(*input);
+  canon_rust::AppendWithRust(*output, input->size(),
+                             [&](rust::Slice<uint8_t> out) {
+                               if constexpr (sizeof(CHAR) == 1) {
+                                 return canon_rust::ref8(rust_input, out);
+                               } else {
+                                 return canon_rust::ref16(rust_input, out);
+                               }
+                             });
   out_ref->len = output->length() - out_ref->begin;
 }
 
@@ -344,21 +192,28 @@ std::u16string_view RemoveUrlWhitespace(std::u16string_view input,
 }
 
 char CanonicalSchemeChar(char16_t ch) {
-  if (ch >= 0x80)
-    return 0;  // Non-ASCII is not supported by schemes.
-  return kSchemeCanonical[ch];
+  // Scheme characters are ASCII letters (lowercased), digits, '+', '-' and
+  // '.'. Everything else, including all non-ASCII, is invalid.
+  if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '+' ||
+      ch == '-' || ch == '.') {
+    return static_cast<char>(ch);
+  }
+  if (ch >= 'A' && ch <= 'Z') {
+    return static_cast<char>(ch - 'A' + 'a');
+  }
+  return 0;
 }
 
 bool CanonicalizeScheme(std::optional<std::string_view> input,
                         CanonOutput* output,
                         Component* out_scheme) {
-  return DoScheme<char, unsigned char>(input, output, out_scheme);
+  return DoScheme(input, output, out_scheme);
 }
 
 bool CanonicalizeScheme(std::optional<std::u16string_view> input,
                         CanonOutput* output,
                         Component* out_scheme) {
-  return DoScheme<char16_t, char16_t>(input, output, out_scheme);
+  return DoScheme(input, output, out_scheme);
 }
 
 bool CanonicalizeUserInfo(std::optional<std::string_view> username,
@@ -366,8 +221,7 @@ bool CanonicalizeUserInfo(std::optional<std::string_view> username,
                           CanonOutput* output,
                           Component* out_username,
                           Component* out_password) {
-  return DoUserInfo<char, unsigned char>(username, password, output,
-                                         out_username, out_password);
+  return DoUserInfo(username, password, output, out_username, out_password);
 }
 
 bool CanonicalizeUserInfo(std::optional<std::u16string_view> username,
@@ -375,36 +229,33 @@ bool CanonicalizeUserInfo(std::optional<std::u16string_view> username,
                           CanonOutput* output,
                           Component* out_username,
                           Component* out_password) {
-  return DoUserInfo<char16_t, char16_t>(username, password, output,
-                                        out_username, out_password);
+  return DoUserInfo(username, password, output, out_username, out_password);
 }
 
 bool CanonicalizePort(std::optional<std::string_view> port_view,
                       int default_port_for_scheme,
                       CanonOutput* output,
                       Component* out_port) {
-  return DoPort<char, unsigned char>(port_view, default_port_for_scheme, output,
-                                     out_port);
+  return DoPort(port_view, default_port_for_scheme, output, out_port);
 }
 
 bool CanonicalizePort(std::optional<std::u16string_view> port_view,
                       int default_port_for_scheme,
                       CanonOutput* output,
                       Component* out_port) {
-  return DoPort<char16_t, char16_t>(port_view, default_port_for_scheme, output,
-                                    out_port);
+  return DoPort(port_view, default_port_for_scheme, output, out_port);
 }
 
 void CanonicalizeRef(std::optional<std::string_view> input,
                      CanonOutput* output,
                      Component* out_ref) {
-  DoCanonicalizeRef<char, unsigned char>(input, output, out_ref);
+  DoCanonicalizeRef(input, output, out_ref);
 }
 
 void CanonicalizeRef(std::optional<std::u16string_view> input,
                      CanonOutput* output,
                      Component* out_ref) {
-  DoCanonicalizeRef<char16_t, char16_t>(input, output, out_ref);
+  DoCanonicalizeRef(input, output, out_ref);
 }
 
 }  // namespace url
