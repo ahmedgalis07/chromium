@@ -46,12 +46,8 @@ void RunBase64Encode(::benchmark::State& state) {
   state.SetBytesProcessed(state.iterations() * state.range(0));
 }
 
-void BM_Base64Encode_ModpB64(::benchmark::State& state) {
-  RunBase64Encode<&Base64EncodeAppendModpB64ForTesting>(state);
-}
-
-void BM_Base64Encode_Base64Simd(::benchmark::State& state) {
-  RunBase64Encode<&Base64EncodeAppendBase64SimdForTesting>(state);
+void BM_Base64Encode(::benchmark::State& state) {
+  RunBase64Encode<&Base64EncodeAppend>(state);
 }
 
 template <DecodeFn Decode>
@@ -70,12 +66,8 @@ void RunBase64Decode(::benchmark::State& state) {
   state.SetBytesProcessed(state.iterations() * state.range(0));
 }
 
-void BM_Base64Decode_ModpB64(::benchmark::State& state) {
-  RunBase64Decode<&Base64DecodeModpB64ForTesting>(state);
-}
-
-void BM_Base64Decode_Base64Simd(::benchmark::State& state) {
-  RunBase64Decode<&Base64DecodeBase64SimdForTesting>(state);
+void BM_Base64Decode(::benchmark::State& state) {
+  RunBase64Decode<static_cast<DecodeFn>(&Base64Decode)>(state);
 }
 
 void AddBenchmarkArgs(::benchmark::Benchmark* benchmark) {
@@ -87,13 +79,11 @@ void AddBenchmarkArgs(::benchmark::Benchmark* benchmark) {
 // TODO(https://crbug.com/40251982): Clean this up after transitioning to
 // `--benchmark_filter` and `--benchmark_list_tests`.
 TEST(Base64PerfTest, Encode) {
-  BENCHMARK(BM_Base64Encode_ModpB64)->Apply(AddBenchmarkArgs);
-  BENCHMARK(BM_Base64Encode_Base64Simd)->Apply(AddBenchmarkArgs);
+  BENCHMARK(BM_Base64Encode)->Apply(AddBenchmarkArgs);
 }
 
 TEST(Base64PerfTest, Decode) {
-  BENCHMARK(BM_Base64Decode_ModpB64)->Apply(AddBenchmarkArgs);
-  BENCHMARK(BM_Base64Decode_Base64Simd)->Apply(AddBenchmarkArgs);
+  BENCHMARK(BM_Base64Decode)->Apply(AddBenchmarkArgs);
 }
 
 }  // namespace

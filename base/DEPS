@@ -9,7 +9,6 @@ include_rules = [
   "+third_party/jni_zero",
   "+third_party/libunwindstack/unwinding/src/libunwindstack/include",
   "+third_party/lss",
-  "+third_party/modp_b64",
   "+third_party/perfetto/include",
   "+third_party/perfetto/protos/perfetto",
   # Conversions between base and Rust types (e.g. base::span <-> rust::Slice)
