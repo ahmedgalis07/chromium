@@ -14,45 +14,17 @@
 #include <vector>
 
 #include "base/compiler_specific.h"
-#include "base/features.h"
 #include "base/numerics/checked_math.h"
 #include "base/strings/escape.h"
 #include "base/strings/string_view_util.h"
 #include "base/test/gtest_util.h"
-#include "base/test/scoped_feature_list.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/fuzztest/src/fuzztest/fuzztest.h"
-#include "third_party/modp_b64/modp_b64.h"
 
 namespace base {
 
-class Base64Test : public testing::TestWithParam<bool> {
- public:
-  Base64Test() = default;
-  Base64Test(const Base64Test&) = delete;
-  Base64Test& operator=(const Base64Test&) = delete;
-  ~Base64Test() override = default;
-
-  void SetUp() override {
-    if (GetParam()) {
-      feature_list_.InitWithFeatures(
-          /*enabled_features=*/{features::kBase64SimdBase64Encode,
-                                features::kBase64SimdBase64Decode},
-          /*disabled_features=*/{});
-    } else {
-      feature_list_.InitWithFeatures(
-          /*enabled_features=*/{},
-          /*disabled_features=*/{features::kBase64SimdBase64Encode,
-                                 features::kBase64SimdBase64Decode});
-    }
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-TEST_P(Base64Test, Basic) {
+TEST(Base64Test, Basic) {
   const std::string kText = "hello world";
   const std::string kBase64Text = "aGVsbG8gd29ybGQ=";
 
@@ -65,7 +37,7 @@ TEST_P(Base64Test, Basic) {
   EXPECT_EQ(kText, decoded);
 }
 
-TEST_P(Base64Test, ForgivingAndStrictDecode) {
+TEST(Base64Test, ForgivingAndStrictDecode) {
   struct {
     const char* in;
 
@@ -108,7 +80,7 @@ TEST_P(Base64Test, ForgivingAndStrictDecode) {
       {"abcdefgh", "i\xB7\x1Dy\xF8!", "i\xB7\x1Dy\xF8!"},
 
       // Non-zero trailing bits are ignored in both modes for compatibility
-      // with modp_b64.
+      // with the previous modp_b64 implementation.
       {"ab==", "i", "i"},
       {"abd=", "i\xB7", "i\xB7"},
 
@@ -169,7 +141,7 @@ TEST_P(Base64Test, ForgivingAndStrictDecode) {
   }
 }
 
-TEST_P(Base64Test, Binary) {
+TEST(Base64Test, Binary) {
   const uint8_t kData[] = {0x00, 0x01, 0xFE, 0xFF};
 
   std::string binary_encoded = Base64Encode(kData);
@@ -197,7 +169,7 @@ TEST_P(Base64Test, Binary) {
   EXPECT_EQ(encoded_with_prefix, "PREFIX" + binary_encoded);
 }
 
-TEST_P(Base64Test, LargeInputs) {
+TEST(Base64Test, LargeInputs) {
   // Exercise the scalar/SIMD decode boundary (64-byte encoded threshold) and
   // all 16-byte tail remainders.
   for (size_t size : {45u, 48u, 49u, 50u, 57u, 64u, 96u, 97u, 98u, 1024u}) {
@@ -273,7 +245,7 @@ TEST_P(Base64Test, LargeInputs) {
   }
 }
 
-TEST_P(Base64Test, InPlace) {
+TEST(Base64Test, InPlace) {
   const std::string kText = "hello world";
   const std::string kBase64Text = "aGVsbG8gd29ybGQ=";
 
@@ -285,7 +257,7 @@ TEST_P(Base64Test, InPlace) {
   EXPECT_EQ(text, kText);
 }
 
-TEST_P(Base64Test, Overflow) {
+TEST(Base64Test, Overflow) {
   // `Base64Encode` makes the input larger, which means inputs whose base64
   // output overflows `size_t`. Actually allocating a span of this size will
   // likely fail, but we test it with a fake span and assume a correct
@@ -294,41 +266,56 @@ TEST_P(Base64Test, Overflow) {
   // Note that, with or without an overflow check, the function will still
   // crash. This test is only meaningful because `EXPECT_CHECK_DEATH` looks for
   // a `CHECK`-based failure.
+  // Largest input whose padded base64 length (plus a NUL) fits in `size_t`.
+  constexpr size_t kMaxInputLen = (SIZE_MAX - 1) / 4 * 3;
   uint8_t b;
-  auto large_span = UNSAFE_TODO(span(&b, MODP_B64_MAX_INPUT_LEN + 1));
+  auto large_span = UNSAFE_TODO(span(&b, kMaxInputLen + 1));
   EXPECT_CHECK_DEATH(Base64Encode(large_span));
 
   std::string output = "PREFIX";
   EXPECT_CHECK_DEATH(Base64EncodeAppend(large_span, &output));
 
-  // `modp_b64_encode_data_len` is a macro, so check `MODP_B64_MAX_INPUT_LEN` is
-  // correct be verifying the computation doesn't overflow.
-  base::CheckedNumeric<size_t> max_len = MODP_B64_MAX_INPUT_LEN;
-  EXPECT_TRUE(modp_b64_encode_data_len(max_len).IsValid());
+  // Check `kMaxInputLen` is correct by verifying the padded encoded length
+  // computation, plus room for a NUL, doesn't overflow at that size.
+  base::CheckedNumeric<size_t> max_len = kMaxInputLen;
+  EXPECT_TRUE(((max_len + 2) / 3 * 4 + 1).IsValid());
 }
 
-INSTANTIATE_TEST_SUITE_P(All, Base64Test, testing::Bool());
+// Checks the decode entry points agree with each other, that failures leave
+// the output untouched, and that successful decodes round-trip through
+// Base64Encode().
+void FuzzBase64DecodeConsistent(std::string_view input,
+                                Base64DecodePolicy policy) {
+  std::string output = "SENTINEL";
+  const bool ok = Base64Decode(input, &output, policy);
+  if (!ok) {
+    EXPECT_EQ(output, "SENTINEL");
+  }
 
-void FuzzBase64DecodeMatches(std::string_view input,
-                             Base64DecodePolicy policy) {
-  std::string modp_output = "MODP_SENTINEL";
-  const bool modp_ok =
-      Base64DecodeModpB64ForTesting(input, &modp_output, policy);
-
-  std::string simd_output = "SIMD_SENTINEL";
-  const bool simd_ok =
-      Base64DecodeBase64SimdForTesting(input, &simd_output, policy);
-
-  EXPECT_EQ(modp_ok, simd_ok);
-  if (modp_ok) {
-    EXPECT_EQ(modp_output, simd_output);
+  if (policy == Base64DecodePolicy::kStrict) {
+    const std::optional<std::vector<uint8_t>> vec_output = Base64Decode(input);
+    EXPECT_EQ(ok, vec_output.has_value());
+    if (ok && vec_output.has_value()) {
+      EXPECT_EQ(output, as_string_view(vec_output.value()));
+    }
   } else {
-    EXPECT_EQ(modp_output, "MODP_SENTINEL");
-    EXPECT_EQ(simd_output, "SIMD_SENTINEL");
+    // Anything accepted by strict decoding must also be accepted, with the
+    // same result, by forgiving decoding.
+    std::string strict_output;
+    if (Base64Decode(input, &strict_output, Base64DecodePolicy::kStrict)) {
+      EXPECT_TRUE(ok);
+      EXPECT_EQ(output, strict_output);
+    }
+  }
+
+  if (ok) {
+    std::string round_trip;
+    EXPECT_TRUE(Base64Decode(Base64Encode(output), &round_trip));
+    EXPECT_EQ(round_trip, output);
   }
 }
 
-FUZZ_TEST(Base64FuzzTest, FuzzBase64DecodeMatches)
+FUZZ_TEST(Base64FuzzTest, FuzzBase64DecodeConsistent)
     .WithDomains(fuzztest::OneOf(fuzztest::Arbitrary<std::string>(),
                                  fuzztest::StringOf(fuzztest::ElementOf<char>(
                                      {'A',  'B',  'C',  'Z',  'a',  'b', 'c',

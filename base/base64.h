@@ -24,21 +24,13 @@ BASE_EXPORT std::string Base64Encode(span<const uint8_t> input);
 BASE_EXPORT void Base64EncodeAppend(span<const uint8_t> input,
                                     std::string* output);
 
-// Exposes Base64EncodeAppend() implementations so they can be tested directly.
-BASE_EXPORT void Base64EncodeAppendModpB64ForTesting(span<const uint8_t> input,
-                                                     std::string* output);
-BASE_EXPORT void Base64EncodeAppendBase64SimdForTesting(
-    span<const uint8_t> input,
-    std::string* output);
-
 // Encodes the input string in base64.
 BASE_EXPORT std::string Base64Encode(std::string_view input);
 
-// Same as Base64Encode(), but does not access any base::Feature. This is only
-// necessary for code that runs at early startup before base::FeatureList
-// registration. As such, there is only a span version.
-// TODO(crbug.com/468035603): Remove this once Base64Encode() stops accessing
-// base::Feature.
+// Identical to Base64Encode(). Kept only for existing early-startup callers;
+// Base64Encode() no longer accesses any base::Feature, so it is safe to call
+// before base::FeatureList registration.
+// TODO(crbug.com/468035603): Migrate callers to Base64Encode() and remove.
 BASE_EXPORT std::string Base64EncodeEarlyStartup(span<const uint8_t> input);
 
 // Decodes the base64 input string.  Returns true if successful and false
@@ -62,25 +54,13 @@ BASE_EXPORT bool Base64Decode(
     std::string* output,
     Base64DecodePolicy policy = Base64DecodePolicy::kStrict);
 
-// Exposes Base64Decode() implementations so they can be tested directly.
-BASE_EXPORT bool Base64DecodeModpB64ForTesting(
-    std::string_view input,
-    std::string* output,
-    Base64DecodePolicy policy = Base64DecodePolicy::kStrict);
-BASE_EXPORT bool Base64DecodeBase64SimdForTesting(
-    std::string_view input,
-    std::string* output,
-    Base64DecodePolicy policy = Base64DecodePolicy::kStrict);
-
 // Decodes the base64 input string. Returns `std::nullopt` if unsuccessful.
 BASE_EXPORT std::optional<std::vector<uint8_t>> Base64Decode(
     std::string_view input);
 
-// Same as Base64Decode(), but does not access any base::Feature. This is only
-// necessary for code that runs at early startup before base::FeatureList
-// registration. As such, there is only a strict `std::optional` version.
-// TODO(crbug.com/587959547): Remove this once Base64Decode() stops accessing
-// base::Feature.
+// Identical to the strict Base64Decode() above. Kept only for existing
+// early-startup callers; Base64Decode() no longer accesses any base::Feature.
+// TODO(crbug.com/587959547): Migrate callers to Base64Decode() and remove.
 BASE_EXPORT std::optional<std::vector<uint8_t>> Base64DecodeEarlyStartup(
     std::string_view input);
 

@@ -1170,7 +1170,6 @@ _base = {
     "//base/third_party/superfasthash",
     "//build:branding_buildflags",
     "//build/config/compiler:compiler_buildflags",
-    "//third_party/modp_b64",
   ]
 
   # Used by metrics/crc32
@@ -4408,7 +4407,7 @@ test("base_unittests") {
   ]
 
   fuzztests = [
-    "Base64FuzzTest.FuzzBase64DecodeMatches",
+    "Base64FuzzTest.FuzzBase64DecodeConsistent",
     "Base64UrlTest.FuzzBase64UrlDecode",
     "Base64UrlTest.FuzzBase64UrlEncode",
     "JSONReaderTest.CanParseAnythingWithoutCrashing",
@@ -4456,7 +4455,6 @@ test("base_unittests") {
     "//third_party/abseil-cpp:test_support",
     "//third_party/fuzztest",
     "//third_party/icu",
-    "//third_party/modp_b64",
 
     # TODO(crbug.com/40158212): Move partition_alloc tests into its repository.
     "allocator/partition_allocator/src/partition_alloc:test_support",

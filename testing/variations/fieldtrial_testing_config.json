@@ -3877,26 +3877,6 @@
             ]
         }
     ],
-    "Base64SimdBase64Encode": [
-        {
-            "platforms": [
-                "android",
-                "android_desktop",
-                "chromeos",
-                "linux",
-                "mac",
-                "windows"
-            ],
-            "experiments": [
-                {
-                    "name": "Enabled",
-                    "enable_features": [
-                        "Base64SimdBase64Encode"
-                    ]
-                }
-            ]
-        }
-    ],
     "BaseLockTrySpin": [
         {
             "platforms": [
