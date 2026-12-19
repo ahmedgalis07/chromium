@@ -4,127 +4,20 @@
 
 #include "url/url_canon_internal.h"
 
-#include <errno.h>
 #include <stddef.h>
-#include <stdlib.h>
-#ifdef __SSE2__
-#include <immintrin.h>
-#elif defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
-#include <cstdio>
 #include <string>
 
-#include "base/bits.h"
-#include "base/numerics/safe_conversions.h"
 #include "base/strings/utf_string_conversion_utils.h"
-#include "url/url_features.h"
+#include "url/url_canon_rust.rs.h"
+#include "url/url_canon_rust_support.h"
+
+// The character-level helpers here (escaping by character type and UTF
+// conversion) are implemented in Rust, in url_canon_core.rs.
 
 namespace url {
 
 namespace {
-
-// Find the initial segment of the given string that consists solely
-// of characters valid for CHAR_QUERY. (We can have false negatives in
-// one specific case, namely the exclamation mark 0x21, but false negatives
-// are fine, and it's not worth adding a separate test for.) This is
-// a fast path to speed up checking of very long query strings that are
-// already valid, which happen on some web pages.
-//
-// This has some startup cost to load the constants and such, so it's
-// usually not worth it for short strings.
-size_t FindInitialQuerySafeString(std::string_view source) {
-#if defined(__SSE2__) || defined(__aarch64__)
-  constexpr size_t kChunkSize = 16;
-  size_t i;
-  for (i = 0; i < base::bits::AlignDown(source.length(), kChunkSize);
-       i += kChunkSize) {
-    char b __attribute__((vector_size(16)));
-    // SAFETY: The size of `b` is sizeof(b), of course. `source.data() + i` has
-    // sizeof(b), which is 16, because the loop condition with
-    // base::bits::AlignDown() ensures it.
-    UNSAFE_BUFFERS(memcpy(&b, source.data() + i, sizeof(b)));
-
-    // Compare each element with the ranges for CHAR_QUERY
-    // (see kSharedCharTypeTable), vectorized so that it creates
-    // a mask of which elements match. For completeness, we could
-    // have had (...) | b == 0x21 here, but exclamation marks are
-    // rare and the extra test costs us some time.
-    auto mask = b >= 0x24 && b <= 0x7e && b != 0x27 && b != 0x3c && b != 0x3e;
-
-#ifdef __SSE2__
-    if (_mm_movemask_epi8(reinterpret_cast<__m128i>(mask)) != 0xffff) {
-      return i;
-    }
-#else
-    if (vminvq_u8(reinterpret_cast<uint8x16_t>(mask)) == 0) {
-      return i;
-    }
-#endif
-  }
-  return i;
-#else
-  // Need SIMD support (with fast reductions) for this to be efficient.
-  return 0;
-#endif
-}
-
-template <typename CHAR, typename UCHAR>
-void DoAppendStringOfType(std::basic_string_view<CHAR> source,
-                          SharedCharTypes type,
-                          CanonOutput* output) {
-  size_t i = 0;
-  size_t length = source.length();
-  // We only instantiate this for char, to avoid a Clang crash
-  // (and because Append() does not support converting).
-  if constexpr (sizeof(CHAR) == 1) {
-    if (type == CHAR_QUERY && length >= kMinimumLengthForSIMD) {
-      i = FindInitialQuerySafeString(source);
-      output->Append(source.substr(0, i));
-    }
-  }
-  for (; i < length; i++) {
-    if (static_cast<UCHAR>(source[i]) >= 0x80) {
-      // ReadUtfCharLossy will fill the code point with
-      // kUnicodeReplacementCharacter when the input is invalid, which is what
-      // we want.
-      base_icu::UChar32 code_point;
-      ReadUtfCharLossy(source, &i, &code_point);
-      AppendUtf8EscapedValue(code_point, output);
-    } else {
-      // Just append the 7-bit character, possibly escaping it.
-      unsigned char uch = static_cast<unsigned char>(source[i]);
-      if (!IsCharOfType(uch, type))
-        AppendEscapedChar(uch, output);
-      else
-        output->push_back(uch);
-    }
-  }
-}
-
-// This function assumes the input values are all contained in 8-bit,
-// although it allows any type. Returns true if input is valid, false if not.
-template <typename CHAR, typename UCHAR>
-void DoAppendInvalidNarrowString(std::basic_string_view<CHAR> input,
-                                 CanonOutput* output) {
-  size_t end = input.length();
-  for (size_t i = 0; i < end; ++i) {
-    UCHAR uch = static_cast<UCHAR>(input[i]);
-    if (uch >= 0x80) {
-      // Handle UTF-8/16 encodings. This call will correctly handle the error
-      // case by appending the invalid character.
-      AppendUtf8EscapedChar(input, &i, output);
-    } else if (uch <= ' ' || uch == 0x7f) {
-      // This function is for error handling, so we escape all control
-      // characters and spaces, but not anything else since we lack
-      // context to do something more specific.
-      AppendEscapedChar(static_cast<unsigned char>(uch), output);
-    } else {
-      output->push_back(static_cast<char>(uch));
-    }
-  }
-}
 
 // Overrides one component, see the Replacements structure for
 // what the various combionations of source pointer and component mean.
@@ -189,16 +82,50 @@ const std::array<char, 8> kCharToHexLookup = {{
 
 const base_icu::UChar32 kUnicodeReplacementCharacter = 0xfffd;
 
+namespace {
+
+template <typename CHAR>
+void DoAppendStringOfType(std::basic_string_view<CHAR> source,
+                          SharedCharTypes type,
+                          CanonOutput* output) {
+  const auto input = canon_rust::ToRust(source);
+  const uint8_t char_type = static_cast<uint8_t>(type);
+  canon_rust::AppendWithRust(
+      *output, source.size(), [&](rust::Slice<uint8_t> out) {
+        if constexpr (sizeof(CHAR) == 1) {
+          return canon_rust::string_of_type8(input, char_type, out);
+        } else {
+          return canon_rust::string_of_type16(input, char_type, out);
+        }
+      });
+}
+
+template <typename CHAR>
+void DoAppendInvalidNarrowString(std::basic_string_view<CHAR> input,
+                                 CanonOutput* output) {
+  const auto rust_input = canon_rust::ToRust(input);
+  canon_rust::AppendWithRust(
+      *output, input.size(), [&](rust::Slice<uint8_t> out) {
+        if constexpr (sizeof(CHAR) == 1) {
+          return canon_rust::invalid_narrow8(rust_input, out);
+        } else {
+          return canon_rust::invalid_narrow16(rust_input, out);
+        }
+      });
+}
+
+}  // namespace
+
 void AppendStringOfType(std::string_view source,
                         SharedCharTypes type,
                         CanonOutput* output) {
-  DoAppendStringOfType<char, unsigned char>(source, type, output);
+  DoAppendStringOfType(source, type, output);
 }
 
 void AppendStringOfType(std::u16string_view source,
                         SharedCharTypes type,
                         CanonOutput* output) {
-  DoAppendStringOfType<char16_t, char16_t>(source, type, output);
+  DoAppendStringOfType(source, type, output);
 }
 
 bool ReadUtfCharLossy(std::string_view str,
@@ -222,32 +149,37 @@ bool ReadUtfCharLossy(std::u16string_view str,
 }
 
 void AppendInvalidNarrowString(std::string_view input, CanonOutput* output) {
-  DoAppendInvalidNarrowString<char, unsigned char>(input, output);
+  DoAppendInvalidNarrowString(input, output);
 }
 
 void AppendInvalidNarrowString(std::u16string_view input, CanonOutput* output) {
-  DoAppendInvalidNarrowString<char16_t, char16_t>(input, output);
+  DoAppendInvalidNarrowString(input, output);
 }
 
 bool ConvertUtf16ToUtf8(std::u16string_view input, CanonOutput* output) {
   bool success = true;
-  for (size_t i = 0; i < input.length(); i++) {
-    base_icu::UChar32 code_point;
-    success &= ReadUtfCharLossy(input, &i, &code_point);
-    AppendUtf8Value(code_point, output);
-  }
+  canon_rust::AppendWithRust(
+      *output, input.size(), [&](rust::Slice<uint8_t> out) {
+        canon_rust::CanonResult result =
+            canon_rust::utf16_to_utf8(canon_rust::ToRust(input), out);
+        success = result.success;
+        return result.len;
+      });
   return success;
 }
 
 bool ConvertUtf8ToUtf16(std::string_view input,
                         CanonOutputT<char16_t>* output) {
-  bool success = true;
-  for (size_t i = 0; i < input.length(); i++) {
-    base_icu::UChar32 code_point;
-    success &= ReadUtfCharLossy(input, &i, &code_point);
-    AppendUtf16Value(code_point, output);
-  }
-  return success;
+  // Each UTF-16 code unit takes at least one byte of UTF-8.
+  const size_t begin = output->length();
+  output->ReserveSizeIfNeeded(begin + input.size());
+  base::span<char16_t> tail = output->Span().subspan(begin);
+  canon_rust::CanonResult result = canon_rust::utf8_to_utf16(
+      canon_rust::ToRust(input),
+      rust::Slice<uint16_t>(reinterpret_cast<uint16_t*>(tail.data()),
+                            tail.size()));
+  output->set_length(begin + result.len);
+  return result.success;
 }
 
 void SetupOverrideComponents(const Replacements<char>& repl,

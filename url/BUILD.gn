@@ -49,6 +49,9 @@ component("url") {
     "url_canon_pathurl.cc",
     "url_canon_query.cc",
     "url_canon_relative.cc",
+    "url_canon_rust_host_info.h",
+    "url_canon_rust_support.cc",
+    "url_canon_rust_support.h",
     "url_canon_stdstring.cc",
     "url_canon_stdstring.h",
     "url_canon_stdurl.cc",
@@ -65,7 +68,11 @@ component("url") {
 
   defines = [ "IS_URL_IMPL" ]
 
-  deps = []
+  deps = [
+    ":url_canon_rust",
+    ":url_canon_rust_idn",
+    "//third_party/rust/cxx/v1:lib",
+  ]
 
   public_deps = [
     "//base",
@@ -441,6 +448,38 @@ if (!is_cronet_build && target_os == "android") {
       configs += [ "//third_party/jdk" ]
     }
   }
+}
+
+# Rust implementation of URL component canonicalization (paths, queries, refs,
+# schemes, user info, ports, hosts and IP addresses) behind url_canon.h. The
+# logic is in the url_canon_core crate, which has no FFI dependencies and its
+# own native unit tests; url_canon_rust is the cxx bridge. Linked into :url,
+# which keeps the C++ API and supplies the ICU-based IDN conversion that the
+# bridge calls back into.
+rust_static_library("url_canon_core") {
+  visibility = [ ":*" ]
+  crate_root = "url_canon_core.rs"
+  sources = [ "url_canon_core.rs" ]
+  build_native_rust_unit_tests = true
+}
+
+rust_static_library("url_canon_rust") {
+  visibility = [ ":url" ]
+  allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
+  crate_root = "url_canon_rust.rs"
+  sources = [ "url_canon_rust.rs" ]
+  cxx_bindings = [ "url_canon_rust.rs" ]
+  deps = [ ":url_canon_core" ]
+  cxx_deps = [ ":url_canon_rust_idn" ]
+}
+
+# The declaration of the C++ function that url_canon_rust calls back into. It
+# is defined in :url (url_canon_rust_support.cc); this separate target avoids
+# a dependency cycle.
+source_set("url_canon_rust_idn") {
+  visibility = [ ":*" ]
+  public = [ "url_canon_rust_idn.h" ]
+  public_deps = [ "//third_party/rust/cxx/v1:lib" ]
 }
 
 # Provides FFI bindings for Chromium's C++ URL types (specifically GURL and
