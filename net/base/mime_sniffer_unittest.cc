@@ -564,6 +564,18 @@ TEST(MimeSnifferTest, ImageTest) {
   mime_type.clear();
 }
 
+// The CR2 magic number used to be written "...\x00CR", which C++ reads as
+// "...\x0CR" because hex escapes are greedy, so CR2 files sniffed as TIFF.
+TEST(MimeSnifferTest, CanonCr2Test) {
+  std::string mime_type;
+  constexpr char kCr2[] =
+      "II\x2a\x00\x10\x00\x00\x00"
+      "CR\x02\x00";
+  EXPECT_TRUE(SniffMimeTypeFromLocalData(
+      std::string_view(kCr2, sizeof(kCr2) - 1), &mime_type));
+  EXPECT_EQ("image/x-canon-cr2", mime_type);
+}
+
 // The tests need char parameters, but the ranges to test include 0xFF, and some
 // platforms have signed chars and are noisy about it. Using an int parameter
 // and casting it to char inside the test case solves both these problems.
