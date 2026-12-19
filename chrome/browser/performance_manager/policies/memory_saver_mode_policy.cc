@@ -4,6 +4,8 @@
 
 #include "chrome/browser/performance_manager/policies/memory_saver_mode_policy.h"
 
+#include "base/base_switches.h"
+#include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/notreached.h"
 #include "build/build_config.h"
@@ -21,6 +23,10 @@
 #endif
 
 namespace performance_manager::policies {
+
+namespace {
+constexpr base::TimeDelta kLowMemoryModeTimeBeforeDiscard = base::Minutes(5);
+}  // namespace
 
 namespace {
 MemorySaverModePolicy* g_memory_saver_mode_policy = nullptr;
@@ -243,6 +249,14 @@ void MemorySaverModePolicy::DiscardPageTimerCallback(
 
 base::TimeDelta MemorySaverModePolicy::GetTimeBeforeDiscardForCurrentMode()
     const {
+  // In --low-memory-mode a background tab is discarded (its renderer memory
+  // freed) after a few minutes instead of hours. It reloads when revisited.
+  static const bool low_memory_mode =
+      base::CommandLine::ForCurrentProcess()->HasSwitch(
+          switches::kLowMemoryMode);
+  if (low_memory_mode) {
+    return kLowMemoryModeTimeBeforeDiscard;
+  }
   switch (mode_) {
     case MemorySaverModeAggressiveness::kConservative:
       return base::Hours(6);

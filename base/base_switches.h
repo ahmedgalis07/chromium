@@ -32,6 +32,13 @@ inline constexpr char kEnableFeatures[] = "enable-features";
 // Force low-end device mode when set.
 inline constexpr char kEnableLowEndDeviceMode[] = "enable-low-end-device-mode";
 
+// Opt-in desktop mode that trades speed and tab-switch latency for the
+// smallest possible memory footprint. It implies kEnableLowEndDeviceMode and
+// additionally turns on aggressive tab discarding, disables the back/forward
+// cache, shares renderer processes per site and tunes V8 for size. See
+// chrome/app/low_memory_mode.cc for the full list.
+inline constexpr char kLowMemoryMode[] = "low-memory-mode";
+
 // Configure the background threadpool field trial.
 inline constexpr char kBackgroundThreadPoolFieldTrial[] =
     "background-thread-pool-field-trial";
