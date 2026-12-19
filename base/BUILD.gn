@@ -1165,6 +1165,7 @@ _base = {
   deps = [
     ":base64_rust_shim",
     ":check_version_internal",
+    ":json_writer_rust",
     "//base/third_party/cityhash",
     "//base/third_party/cityhash_v103",
     "//base/third_party/superfasthash",
@@ -2852,6 +2853,24 @@ rust_static_library("base64_rust_shim") {
   sources = [ "base64_rust_shim.rs" ]
   cxx_bindings = [ "base64_rust_shim.rs" ]
   deps = [ "//third_party/rust/base64/v0_23:lib" ]
+}
+
+# Rust implementation of base/json/string_escape.h and of the output
+# formatting in base/json/json_writer.cc. The logic is in string_escape_core.rs
+# and json_writer_core.rs, which have no FFI dependencies; json_writer_rust.rs
+# is the cxx bridge.
+rust_static_library("json_writer_rust") {
+  visibility = [ ":base" ]
+  allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
+  crate_root = "json/json_writer_rust.rs"
+  sources = [
+    "json/json_writer_core.rs",
+    "json/json_writer_rust.rs",
+    "json/string_escape_core.rs",
+  ]
+  cxx_bindings = [ "json/json_writer_rust.rs" ]
+  deps = [ "//third_party/rust/ryu/v1:lib" ]
+  build_native_rust_unit_tests = true
 }
 
 if (is_android) {
