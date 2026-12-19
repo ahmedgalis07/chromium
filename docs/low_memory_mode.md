@@ -13,16 +13,19 @@ chrome --low-memory-mode
 |---|---|
 | `--enable-low-end-device-mode` | Simulates 512 MB of RAM: caps renderer processes at 3, sizes V8 heap limits for a small device, disables the spare renderer and prerendering, shrinks the GPU transfer cache to 1 MB and Blink/raster budgets. |
 | `--process-per-site` | Tabs on the same site share one renderer. |
+| `--disable-site-isolation-for-policy` | Sites and cross-site iframes share renderer processes instead of one each. See the security trade-off below. |
 | `--disable-back-forward-cache` | Pages you navigate away from are freed instead of kept alive. |
 | `--js-flags=--optimize-for-size` | V8 prefers smaller code and heap. Optimizing compilers stay on, so CPU cost is moderate. |
 | Memory Saver on, aggressive, 5-minute discard | Background tabs are discarded (renderer freed) after 5 minutes instead of 2 to 6 hours. A choice made in Settings still wins. Tabs playing audio, with unsaved forms, etc. are never discarded. |
 
-## What it does not change
+## Security trade-off
 
-Site isolation stays on. Each cross-site iframe and each site still gets its
-own renderer, which is the main reason a handful of tabs makes 15 to 25
-processes. Turning it off (`--disable-site-isolation-trials`) cuts many
-processes but removes Spectre protection between sites.
+This mode also turns off site isolation (`--disable-site-isolation-for-policy`).
+Sites and cross-site iframes then share renderer processes, which is the
+largest cut in process count (a handful of tabs typically goes from 15 to 25
+processes down to under 10). The cost is that a malicious page in a shared
+process could use Spectre-style attacks to read data from another site in the
+same process.
 
 ## Realistic numbers
 

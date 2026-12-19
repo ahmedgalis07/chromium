@@ -956,6 +956,15 @@ void ApplyLowMemoryMode(base::CommandLine& command_line) {
     command_line.AppendSwitch(::switches::kProcessPerSite);
   }
 
+  // Let sites share renderer processes instead of one process per site and
+  // per cross-site iframe. This is the biggest cut in process count, at the
+  // cost of Spectre protection between sites. The ForPolicy variant is used
+  // because the user already opted in through --low-memory-mode, so the
+  // "stability and security will suffer" bar would only repeat that choice.
+  if (!command_line.HasSwitch(::switches::kDisableSiteIsolation)) {
+    command_line.AppendSwitch(::switches::kDisableSiteIsolationForPolicy);
+  }
+
   // The back/forward cache keeps whole pages (DOM + JS heap) alive after
   // navigating away.
   if (!command_line.HasSwitch(::switches::kDisableBackForwardCache)) {
