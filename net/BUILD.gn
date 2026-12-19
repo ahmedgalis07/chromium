@@ -215,6 +215,31 @@ source_set("chrome_root_store_data") {
   }
 }
 
+# The Content-Disposition parser behind http/http_content_disposition.h. The
+# logic is in http_content_disposition_core.rs, which has no FFI dependencies;
+# http_content_disposition_rust.rs is the cxx bridge. Charset conversion stays
+# in C++ (ICU), declared in the _rust_host.h header and defined in
+# http_content_disposition.cc.
+source_set("http_content_disposition_rust_host") {
+  visibility = [ ":*" ]
+  public = [ "http/http_content_disposition_rust_host.h" ]
+  public_deps = [ "//third_party/rust/cxx/v1:lib" ]
+}
+
+rust_static_library("http_content_disposition_rust") {
+  visibility = [ ":*" ]
+  allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
+  crate_root = "http/http_content_disposition_rust.rs"
+  sources = [
+    "http/http_content_disposition_core.rs",
+    "http/http_content_disposition_rust.rs",
+  ]
+  cxx_bindings = [ "http/http_content_disposition_rust.rs" ]
+  cxx_deps = [ ":http_content_disposition_rust_host" ]
+  deps = [ "//base:escape_core" ]
+  build_native_rust_unit_tests = true
+}
+
 rust_static_library("http_chunked_decoder_rust") {
   crate_root = "http/http_chunked_decoder.rs"
   sources = [ "http/http_chunked_decoder.rs" ]
@@ -1439,6 +1464,8 @@ component("net") {
 
   deps = [
     ":http_chunked_decoder_rust",
+    ":http_content_disposition_rust",
+    ":http_content_disposition_rust_host",
     ":net_deps",
     "//components/network_time/time_tracker",
     "//components/unexportable_keys",

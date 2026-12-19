@@ -8,7 +8,9 @@
 //! types onto it. See escape.cc for the C++ side, which owns all allocation:
 //! it sizes each output buffer once and Rust fills it in place.
 
-mod escape_core;
+chromium::import! {
+    "//base:escape_core";
+}
 
 use escape_core::{rule, Charmap};
 
