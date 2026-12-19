@@ -4,23 +4,51 @@
 
 #include "base/strings/string_number_conversions.h"
 
-#include <iterator>
 #include <string>
 #include <string_view>
 
+#include "base/check.h"
 #include "base/containers/span.h"
-#include "base/logging.h"
 #include "base/strings/string_number_conversions_internal.h"
+
+// The conversions themselves are implemented in Rust; see
+// string_number_conversions_internal.h.
 
 namespace base {
 
 namespace {
 
-size_t HexStringSizeToByteSize(size_t hex_string_size) {
-  if (hex_string_size > 0 && hex_string_size % 2 == 0) {
-    return hex_string_size / 2;
-  }
-  return 0;
+std::string HexEncodeImpl(span<const uint8_t> bytes, bool uppercase) {
+  // Each input byte creates two output hex characters. Size the string once
+  // and let Rust fill it in place.
+  std::string ret(bytes.size() * 2, '\0');
+  internal::hex_encode_into(
+      rust::Slice<const uint8_t>(bytes.data(), bytes.size()),
+      rust::Slice<uint8_t>(reinterpret_cast<uint8_t*>(ret.data()), ret.size()),
+      uppercase);
+  return ret;
+}
+
+// Decodes `input` into `output`, which must have room for `input.size() / 2`
+// bytes. Sets `*written` to the number of bytes decoded before any error.
+bool HexDecode(std::string_view input, span<uint8_t> output, size_t* written) {
+  return internal::hex_decode_into(
+      internal::ToRustSlice(input),
+      rust::Slice<uint8_t>(output.data(), output.size()), *written);
+}
+
+// Appends the bytes decoded from `input` to `output` and returns whether all
+// of `input` was valid. On failure, the bytes decoded before the first
+// invalid pair are still appended.
+template <typename Container>
+bool HexStringAppendTo(std::string_view input, Container& output) {
+  const size_t old_size = output.size();
+  output.resize(old_size + input.size() / 2);
+  size_t written = 0;
+  const bool valid = HexDecode(
+      input, as_writable_byte_span(output).subspan(old_size), &written);
+  output.resize(old_size + written);
+  return valid;
 }
 
 }  // namespace
@@ -129,23 +157,15 @@ bool StringToSizeT(std::u16string_view input, size_t* output) {
 }
 
 bool StringToDouble(std::string_view input, double* output) {
-  return internal::StringToDoubleImpl(input, input.data(), *output);
+  return internal::StringToDoubleImpl(input, *output);
 }
 
 bool StringToDouble(std::u16string_view input, double* output) {
-  return internal::StringToDoubleImpl(
-      input, reinterpret_cast<const uint16_t*>(input.data()), *output);
+  return internal::StringToDoubleImpl(input, *output);
 }
 
 std::string HexEncode(span<const uint8_t> bytes) {
-  // Each input byte creates two output hex characters.
-  std::string ret;
-  ret.reserve(bytes.size() * 2);
-
-  for (uint8_t byte : bytes) {
-    AppendHexEncodedByte(byte, ret);
-  }
-  return ret;
+  return HexEncodeImpl(bytes, /*uppercase=*/true);
 }
 
 std::string HexEncode(std::string_view chars) {
@@ -153,14 +173,7 @@ std::string HexEncode(std::string_view chars) {
 }
 
 std::string HexEncodeLower(base::span<const uint8_t> bytes) {
-  // Each input byte creates two output hex characters.
-  std::string ret;
-  ret.reserve(bytes.size() * 2);
-
-  for (uint8_t byte : bytes) {
-    AppendHexEncodedByte(byte, ret, /*uppercase=*/false);
-  }
-  return ret;
+  return HexEncodeImpl(bytes, /*uppercase=*/false);
 }
 
 std::string HexEncodeLower(std::string_view chars) {
@@ -185,28 +198,20 @@ bool HexStringToUInt64(std::string_view input, uint64_t* output) {
 
 bool HexStringToBytes(std::string_view input, std::vector<uint8_t>* output) {
   DCHECK(output->empty());
-  if (size_t byte_size = HexStringSizeToByteSize(input.size())) {
-    output->reserve(byte_size);
-  }
-  return internal::HexStringToByteContainer<uint8_t>(
-      input, std::back_inserter(*output));
+  return HexStringAppendTo(input, *output);
 }
 
 bool HexStringToString(std::string_view input, std::string* output) {
   DCHECK(output->empty());
-  if (size_t byte_size = HexStringSizeToByteSize(input.size())) {
-    output->reserve(byte_size);
-  }
-  return internal::HexStringToByteContainer<char>(input,
-                                                  std::back_inserter(*output));
+  return HexStringAppendTo(input, *output);
 }
 
 bool HexStringToSpan(std::string_view input, span<uint8_t> output) {
   if (input.size() / 2 != output.size()) {
     return false;
   }
-
-  return internal::HexStringToByteContainer<uint8_t>(input, output.begin());
+  size_t written = 0;
+  return HexDecode(input, output, &written);
 }
 
 }  // namespace base

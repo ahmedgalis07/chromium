@@ -5,277 +5,152 @@
 #ifndef BASE_STRINGS_STRING_NUMBER_CONVERSIONS_INTERNAL_H_
 #define BASE_STRINGS_STRING_NUMBER_CONVERSIONS_INTERNAL_H_
 
-#include <errno.h>
-#include <stdlib.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include <array>
-#include <limits>
-#include <optional>
 #include <string_view>
+#include <type_traits>
 
-#include "base/check.h"
-#include "base/compiler_specific.h"
 #include "base/containers/span.h"
-#include "base/logging.h"
-#include "base/numerics/safe_math.h"
-#include "base/strings/string_util.h"
-#include "base/third_party/double_conversion/src/double-conversion/double-conversion.h"
+#include "base/strings/string_number_conversions_rust.rs.h"
+#include "third_party/rust/cxx/v1/cxx.h"
+
+// The conversions are implemented in Rust, in
+// string_number_conversions_core.rs, and exposed through the cxx bridge in
+// string_number_conversions_rust.rs. These templates adapt them to the
+// narrow, UTF-16 and (on Windows) wide string types. Formatting writes into a
+// stack buffer, so producing a string allocates only the string itself. The
+// buffers are zero-initialized because Rust may not see uninitialized memory
+// through a slice.
 
 namespace base::internal {
 
+// Sizes of the output buffers the Rust formatting functions require.
+inline constexpr size_t kIntBufferSize = 21;
+inline constexpr size_t kShortestDoubleBufferSize = 32;
+inline constexpr size_t kFixedDoubleBufferSize = 162;
+
+template <typename CharT>
+auto ToRustSlice(std::basic_string_view<CharT> input) {
+  if constexpr (sizeof(CharT) == 1) {
+    return rust::Slice<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(input.data()), input.size());
+  } else {
+    // char16_t, and wchar_t on Windows, have the same size and
+    // representation as uint16_t.
+    static_assert(sizeof(CharT) == 2);
+    return rust::Slice<const uint16_t>(
+        reinterpret_cast<const uint16_t*>(input.data()), input.size());
+  }
+}
+
+template <size_t N>
+rust::Slice<uint8_t> ToRustSlice(std::array<char, N>& buffer) {
+  return rust::Slice<uint8_t>(reinterpret_cast<uint8_t*>(buffer.data()), N);
+}
+
+// Builds a string of any character type from ASCII bytes.
+template <typename STR>
+STR ToString(span<const char> chars) {
+  return STR(chars.begin(), chars.end());
+}
+
 template <typename STR, typename INT>
-static STR IntToStringT(INT value) {
-  // log10(2) ~= 0.3 bytes needed per bit or per byte log10(2**8) ~= 2.4.
-  // So round up to allocate 3 output characters per byte, plus 1 for '-'.
-  const size_t kOutputBufSize =
-      3 * sizeof(INT) + std::numeric_limits<INT>::is_signed;
-
-  // Create the string in a temporary buffer, write it back to front, and
-  // then return the substr of what we ended up using.
-  using CHR = typename STR::value_type;
-  std::array<CHR, kOutputBufSize> outbuf = {};
-
-  // The ValueOrDie call below can never fail, because UnsignedAbs is valid
-  // for all valid inputs.
-  std::make_unsigned_t<INT> res =
-      CheckedNumeric<INT>(value).UnsignedAbs().ValueOrDie();
-
-  // Fill digits right-to-left.
-  size_t write = outbuf.size();
-  do {
-    const CHR digit = static_cast<CHR>((res % 10) + '0');
-    outbuf[--write] = digit;
-    res /= 10;
-  } while (res != 0);
-
-  if (IsValueNegative(value)) {
-    outbuf[--write] = static_cast<CHR>('-');
+STR IntToStringT(INT value) {
+  static_assert(std::is_integral_v<INT> && sizeof(INT) <= 8);
+  std::array<char, kIntBufferSize> buffer{};
+  // Rust writes the digits right-aligned and returns where they start.
+  size_t start;
+  if constexpr (std::is_signed_v<INT>) {
+    start = format_i64(static_cast<int64_t>(value), ToRustSlice(buffer));
+  } else {
+    start = format_u64(static_cast<uint64_t>(value), ToRustSlice(buffer));
   }
-
-  auto result_span = base::span(outbuf).subspan(write);
-  return STR(result_span.begin(), result_span.end());
+  return ToString<STR>(span<const char>(buffer).subspan(start));
 }
 
-// Utility to convert a character to a digit in a given base
-template <int BASE, typename CHAR>
-std::optional<uint8_t> CharToDigit(CHAR c) {
-  static_assert(1 <= BASE && BASE <= 36, "BASE needs to be in [1, 36]");
-  if (c >= '0' && c < '0' + std::min(BASE, 10)) {
-    return static_cast<uint8_t>(c - '0');
-  }
-
-  if (c >= 'a' && c < 'a' + BASE - 10) {
-    return static_cast<uint8_t>(c - 'a' + 10);
-  }
-
-  if (c >= 'A' && c < 'A' + BASE - 10) {
-    return static_cast<uint8_t>(c - 'A' + 10);
-  }
-
-  return std::nullopt;
+template <typename STR>
+STR DoubleToStringT(double value) {
+  std::array<char, kShortestDoubleBufferSize> buffer{};
+  const size_t length = format_double_shortest(value, ToRustSlice(buffer));
+  return ToString<STR>(span<const char>(buffer).first(length));
 }
 
-template <typename Number, int kBase>
-class StringToNumberParser {
- public:
-  struct Result {
-    Number value = 0;
-    bool valid = false;
-  };
+template <typename STR>
+STR DoubleToStringFixedT(double value, int digits) {
+  std::array<char, kFixedDoubleBufferSize> buffer{};
+  const size_t length = format_double_fixed(value, digits, ToRustSlice(buffer));
+  return ToString<STR>(span<const char>(buffer).first(length));
+}
 
-  static constexpr Number kMin = std::numeric_limits<Number>::min();
-  static constexpr Number kMax = std::numeric_limits<Number>::max();
-
-  // Sign provides:
-  //  - a static function, CheckBounds, that determines whether the next digit
-  //    causes an overflow/underflow
-  //  - a static function, Increment, that appends the next digit appropriately
-  //    according to the sign of the number being parsed.
-  template <typename Sign>
-  class Base {
-   public:
-    template <typename Iter>
-    static Result Invoke(Iter begin, Iter end) {
-      Number value = 0;
-
-      if (begin == end) {
-        return {value, false};
-      }
-
-      // Note: no performance difference was found when using template
-      // specialization to remove this check in bases other than 16
-      if (kBase == 16 && end - begin > 2 && *begin == '0' &&
-          (*(begin + 1) == 'x' || *(begin + 1) == 'X')) {
-        begin += 2;
-      }
-
-      for (Iter current = begin; current != end; ++current) {
-        std::optional<uint8_t> new_digit = CharToDigit<kBase>(*current);
-
-        if (!new_digit) {
-          return {value, false};
-        }
-
-        if (current != begin) {
-          Result result = Sign::CheckBounds(value, *new_digit);
-          if (!result.valid) {
-            return result;
-          }
-
-          value *= kBase;
-        }
-
-        value = Sign::Increment(value, *new_digit);
-      }
-      return {value, true};
+// Parses `input` as a decimal (`kHex` false) or hexadecimal integer into
+// `output`. Dispatches on the size and signedness of `VALUE`, so that, for
+// example, size_t uses the 32- or 64-bit parser as appropriate.
+template <bool kHex, typename CharT, typename VALUE>
+bool StringToIntT(std::basic_string_view<CharT> input, VALUE& output) {
+  static_assert(std::is_integral_v<VALUE>);
+  static_assert(sizeof(VALUE) == 4 || sizeof(VALUE) == 8);
+  using Fixed = std::conditional_t<
+      std::is_signed_v<VALUE>,
+      std::conditional_t<sizeof(VALUE) == 4, int32_t, int64_t>,
+      std::conditional_t<sizeof(VALUE) == 4, uint32_t, uint64_t>>;
+  const auto slice = ToRustSlice(input);
+  Fixed value = 0;
+  bool valid;
+  if constexpr (kHex) {
+    static_assert(sizeof(CharT) == 1);
+    if constexpr (std::is_same_v<Fixed, int32_t>) {
+      valid = hex_string_to_i32(slice, value);
+    } else if constexpr (std::is_same_v<Fixed, uint32_t>) {
+      valid = hex_string_to_u32(slice, value);
+    } else if constexpr (std::is_same_v<Fixed, int64_t>) {
+      valid = hex_string_to_i64(slice, value);
+    } else {
+      valid = hex_string_to_u64(slice, value);
     }
-  };
-
-  class Positive : public Base<Positive> {
-   public:
-    static Result CheckBounds(Number value, uint8_t new_digit) {
-      if (value > static_cast<Number>(kMax / kBase) ||
-          (value == static_cast<Number>(kMax / kBase) &&
-           new_digit > kMax % kBase)) {
-        return {kMax, false};
-      }
-      return {value, true};
+  } else if constexpr (sizeof(CharT) == 1) {
+    if constexpr (std::is_same_v<Fixed, int32_t>) {
+      valid = string_to_i32(slice, value);
+    } else if constexpr (std::is_same_v<Fixed, uint32_t>) {
+      valid = string_to_u32(slice, value);
+    } else if constexpr (std::is_same_v<Fixed, int64_t>) {
+      valid = string_to_i64(slice, value);
+    } else {
+      valid = string_to_u64(slice, value);
     }
-    static Number Increment(Number lhs, uint8_t rhs) { return lhs + rhs; }
-  };
-
-  class Negative : public Base<Negative> {
-   public:
-    static Result CheckBounds(Number value, uint8_t new_digit) {
-      if (value < kMin / kBase ||
-          (value == kMin / kBase && new_digit > 0 - kMin % kBase)) {
-        return {kMin, false};
-      }
-      return {value, true};
+  } else {
+    if constexpr (std::is_same_v<Fixed, int32_t>) {
+      valid = string16_to_i32(slice, value);
+    } else if constexpr (std::is_same_v<Fixed, uint32_t>) {
+      valid = string16_to_u32(slice, value);
+    } else if constexpr (std::is_same_v<Fixed, int64_t>) {
+      valid = string16_to_i64(slice, value);
+    } else {
+      valid = string16_to_u64(slice, value);
     }
-    static Number Increment(Number lhs, uint8_t rhs) { return lhs - rhs; }
-  };
-};
-
-template <typename Number, int kBase, typename CharT>
-auto StringToNumber(std::basic_string_view<CharT> input) {
-  using Parser = StringToNumberParser<Number, kBase>;
-  using Result = typename Parser::Result;
-
-  bool has_leading_whitespace = false;
-  auto begin = input.begin();
-  auto end = input.end();
-
-  while (begin != end && IsAsciiWhitespace(*begin)) {
-    has_leading_whitespace = true;
-    ++begin;
   }
+  output = static_cast<VALUE>(value);
+  return valid;
+}
 
-  if (begin != end && *begin == '-') {
-    if (!std::numeric_limits<Number>::is_signed) {
-      return Result{0, false};
-    }
+template <typename CharT, typename VALUE>
+bool StringToIntImpl(std::basic_string_view<CharT> input, VALUE& output) {
+  return StringToIntT</*kHex=*/false>(input, output);
+}
 
-    Result result = Parser::Negative::Invoke(begin + 1, end);
-    result.valid &= !has_leading_whitespace;
-    return result;
+template <typename VALUE>
+bool HexStringToIntImpl(std::string_view input, VALUE& output) {
+  return StringToIntT</*kHex=*/true>(input, output);
+}
+
+template <typename CharT>
+bool StringToDoubleImpl(std::basic_string_view<CharT> input, double& output) {
+  if constexpr (sizeof(CharT) == 1) {
+    return string_to_double(ToRustSlice(input), output);
+  } else {
+    return string16_to_double(ToRustSlice(input), output);
   }
-
-  if (begin != end && *begin == '+') {
-    ++begin;
-  }
-
-  Result result = Parser::Positive::Invoke(begin, end);
-  result.valid &= !has_leading_whitespace;
-  return result;
-}
-
-template <typename T, typename VALUE, typename CharT = typename T::value_type>
-bool StringToIntImpl(T input, VALUE& output) {
-  auto result = StringToNumber<VALUE, 10, CharT>(input);
-  output = result.value;
-  return result.valid;
-}
-
-template <typename T, typename VALUE, typename CharT = typename T::value_type>
-bool HexStringToIntImpl(T input, VALUE& output) {
-  auto result = StringToNumber<VALUE, 16, CharT>(input);
-  output = result.value;
-  return result.valid;
-}
-
-static const double_conversion::DoubleToStringConverter*
-GetDoubleToStringConverter() {
-  static double_conversion::DoubleToStringConverter converter(
-      double_conversion::DoubleToStringConverter::EMIT_POSITIVE_EXPONENT_SIGN,
-      nullptr, nullptr, 'e', -6, 12, 0, 0);
-  return &converter;
-}
-
-template <typename StringT>
-StringT DoubleToStringT(double value) {
-  std::array<char, 32> buffer;
-  double_conversion::StringBuilder builder(buffer.data(), buffer.size());
-  GetDoubleToStringConverter()->ToShortest(value, &builder);
-  auto result_span =
-      base::span(buffer).first(static_cast<size_t>(builder.position()));
-  return StringT(result_span.begin(), result_span.end());
-}
-
-template <typename StringT>
-StringT DoubleToStringFixedT(double value, int digits) {
-  std::array<char, 32> buffer;
-  double_conversion::StringBuilder builder(buffer.data(), buffer.size());
-  GetDoubleToStringConverter()->ToFixed(value, digits, &builder);
-  auto result_span =
-      base::span(buffer).first(static_cast<size_t>(builder.position()));
-  return StringT(result_span.begin(), result_span.end());
-}
-
-template <typename STRING, typename CHAR>
-bool StringToDoubleImpl(STRING input, const CHAR* data, double& output) {
-  static double_conversion::StringToDoubleConverter converter(
-      double_conversion::StringToDoubleConverter::ALLOW_LEADING_SPACES |
-          double_conversion::StringToDoubleConverter::ALLOW_TRAILING_JUNK,
-      0.0, 0, nullptr, nullptr);
-
-  int processed_characters_count;
-  output = converter.StringToDouble(data, checked_cast<int>(input.size()),
-                                    &processed_characters_count);
-
-  // Cases to return false:
-  //  - If the input string is empty, there was nothing to parse.
-  //  - If the value saturated to HUGE_VAL.
-  //  - If the entire string was not processed, there are either characters
-  //    remaining in the string after a parsed number, or the string does not
-  //    begin with a parseable number.
-  //  - If the first character is a space, there was leading whitespace. Note
-  //    that this checks using IsWhitespace(), which behaves differently for
-  //    wide and narrow characters -- that is intentional and matches the
-  //    behavior of the double_conversion library's whitespace-skipping
-  //    algorithm.
-  return !input.empty() && output != HUGE_VAL && output != -HUGE_VAL &&
-         static_cast<size_t>(processed_characters_count) == input.size() &&
-         !IsWhitespace(input[0]);
-}
-
-template <typename Char, typename OutIter>
-static bool HexStringToByteContainer(std::string_view input, OutIter output) {
-  size_t count = input.size();
-  if (count == 0 || (count % 2) != 0) {
-    return false;
-  }
-  for (uintptr_t i = 0; i < count / 2; ++i) {
-    // most significant 4 bits
-    std::optional<uint8_t> msb = CharToDigit<16>(input[i * 2]);
-    // least significant 4 bits
-    std::optional<uint8_t> lsb = CharToDigit<16>(input[i * 2 + 1]);
-    if (!msb || !lsb) {
-      return false;
-    }
-    *(output++) = static_cast<Char>((*msb << 4) | *lsb);
-  }
-  return true;
 }
 
 }  // namespace base::internal

@@ -935,8 +935,22 @@ TEST(StringNumberConversionsTest, DoubleToStringFixedPrecision) {
     int digits;
     const char* expected;
   } cases[] = {
-      {0.0, 0, "0"},      {0.0, 3, "0.000"},     {0.5, 3, "0.500"},
-      {1.25, 3, "1.250"}, {1.33518, 3, "1.335"}, {1.33578, 3, "1.336"},
+      {0.0, 0, "0"},
+      {0.0, 3, "0.000"},
+      {0.5, 3, "0.500"},
+      {1.25, 3, "1.250"},
+      {1.33518, 3, "1.335"},
+      {1.33578, 3, "1.336"},
+      // Exact halves round away from zero.
+      {2.5, 0, "3"},
+      {-0.125, 2, "-0.13"},
+      // Outputs longer than 31 characters. The previous implementation wrote
+      // these past the end of a 32-byte stack buffer.
+      {1e40, 2, "10000000000000000303786028427003666890752.00"},
+      {1.0 / 3.0, 40, "0.3333333333333333148296162562473909929395"},
+      // Out of range for fixed notation.
+      {1e60, 0, ""},
+      {1.0, 101, ""},
   };
 
   for (const auto& i : cases) {

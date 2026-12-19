@@ -64,8 +64,7 @@ bool StringToSizeT(std::wstring_view input, size_t* output) {
 }
 
 bool StringToDouble(std::wstring_view input, double* output) {
-  return internal::StringToDoubleImpl(
-      input, reinterpret_cast<const uint16_t*>(input.data()), *output);
+  return internal::StringToDoubleImpl(input, *output);
 }
 
 }  // namespace base

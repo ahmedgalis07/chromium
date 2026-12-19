@@ -12,11 +12,21 @@
 namespace base {
 
 bool StringToUint128(std::string_view input, absl::uint128* output) {
-  return internal::StringToIntImpl(input, *output);
+  uint64_t high = 0;
+  uint64_t low = 0;
+  const bool valid =
+      internal::string_to_u128(internal::ToRustSlice(input), high, low);
+  *output = absl::MakeUint128(high, low);
+  return valid;
 }
 
 bool HexStringToUInt128(std::string_view input, absl::uint128* output) {
-  return internal::HexStringToIntImpl(input, *output);
+  uint64_t high = 0;
+  uint64_t low = 0;
+  const bool valid =
+      internal::hex_string_to_u128(internal::ToRustSlice(input), high, low);
+  *output = absl::MakeUint128(high, low);
+  return valid;
 }
 
 }  // namespace base
