@@ -44,20 +44,34 @@
 
 #include "net/cookies/parsed_cookie.h"
 
-#include <algorithm>
+#include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
-#include "base/containers/fixed_flat_set.h"
-#include "base/numerics/checked_math.h"
-#include "base/strings/string_util.h"
-#include "net/base/features.h"
+#include "base/check.h"
+#include "base/check_op.h"
+#include "base/containers/span.h"
+#include "base/containers/span_rust.h"
+#include "base/notreached.h"
 #include "net/cookies/cookie_constants.h"
 #include "net/cookies/cookie_inclusion_status.h"
-#include "net/http/http_util.h"
+#include "net/cookies/parsed_cookie_rust.rs.h"
+#include "third_party/rust/cxx/v1/cxx.h"
+
+// The parsing and validation logic is implemented in Rust, in
+// parsed_cookie_core.rs, and exposed through the cxx bridge in
+// parsed_cookie_rust.rs. This file adapts it to the C++ API: Rust reports
+// byte ranges into its input, and the strings that are kept are copied out
+// here, once each.
+
+namespace net {
 
 namespace {
+
+namespace ffi = cookie_parsing;
 
 constexpr std::string_view kPathTokenName = "path";
 constexpr std::string_view kDomainTokenName = "domain";
@@ -69,112 +83,63 @@ constexpr std::string_view kSameSiteTokenName = "samesite";
 constexpr std::string_view kPriorityTokenName = "priority";
 constexpr std::string_view kPartitionedTokenName = "partitioned";
 
-constexpr char kTerminatorRawString[] = "\n\r\0";
-constexpr std::string_view kTerminator(kTerminatorRawString,
-                                       sizeof(kTerminatorRawString) - 1);
-constexpr std::string_view kWhitespace = " \t";
-constexpr char kValueSeparator = ';';
-constexpr std::string_view kTokenSeparator = ";=";
+static_assert(ParsedCookie::kMaxCookieNamePlusValueSize == 4096,
+              "Keep in sync with MAX_NAME_PLUS_VALUE_SIZE in "
+              "parsed_cookie_core.rs");
+static_assert(ParsedCookie::kMaxCookieAttributeValueSize == 1024,
+              "Keep in sync with MAX_ATTRIBUTE_VALUE_SIZE in "
+              "parsed_cookie_core.rs");
 
-// Returns true if |c| occurs in |chars|
-// TODO(erikwright): maybe make this take an iterator, could check for end also?
-inline bool CharIsA(const char c, std::string_view chars) {
-  return chars.find(c) != std::string_view::npos;
+// Cookie lines rarely have more pairs than this, so parsing them needs no
+// heap allocation beyond the strings that are kept. Lines with more are
+// parsed twice.
+constexpr size_t kInlinePairs = 8;
+
+rust::Slice<const uint8_t> ToRustSlice(std::string_view text) {
+  return base::SpanToRustSlice(base::as_byte_span(text));
 }
 
-// Seek the iterator to the first occurrence of |character|.
-// Returns true if it hits the end, false otherwise.
-inline bool SeekToCharacter(std::string_view::iterator* it,
-                            const std::string_view::iterator& end,
-                            const char character) {
-  for (; *it != end && **it != character; ++(*it)) {
-  }
-  return *it == end;
+std::string_view SubView(std::string_view text, size_t start, size_t end) {
+  return text.substr(start, end - start);
 }
 
-// Seek the iterator to the first occurrence of a character in |chars|.
-// Returns true if it hit the end, false otherwise.
-inline bool SeekTo(std::string_view::iterator* it,
-                   const std::string_view::iterator& end,
-                   std::string_view chars) {
-  for (; *it != end && !CharIsA(**it, chars); ++(*it)) {
+void AddExclusion(ffi::Exclusion exclusion, CookieInclusionStatus& status) {
+  using Reason = CookieInclusionStatus::ExclusionReason;
+  switch (exclusion) {
+    case ffi::Exclusion::NoExclusion:
+      return;
+    case ffi::Exclusion::DisallowedCharacter:
+      status.AddExclusionReason(Reason::EXCLUDE_DISALLOWED_CHARACTER);
+      return;
+    case ffi::Exclusion::NoCookieContent:
+      status.AddExclusionReason(Reason::EXCLUDE_NO_COOKIE_CONTENT);
+      return;
+    case ffi::Exclusion::NameValuePairExceedsMaxSize:
+      status.AddExclusionReason(
+          Reason::EXCLUDE_NAME_VALUE_PAIR_EXCEEDS_MAX_SIZE);
+      return;
   }
-  return *it == end;
-}
-// Seek the iterator to the first occurrence of a character not in |chars|.
-// Returns true if it hit the end, false otherwise.
-inline bool SeekPast(std::string_view::iterator* it,
-                     const std::string_view::iterator& end,
-                     std::string_view chars) {
-  for (; *it != end && CharIsA(**it, chars); ++(*it)) {
-  }
-  return *it == end;
-}
-inline bool SeekBackPast(std::string_view::iterator* it,
-                         const std::string_view::iterator& end,
-                         std::string_view chars) {
-  for (; *it != end && CharIsA(**it, chars); --(*it)) {
-  }
-  return *it == end;
+  NOTREACHED();
 }
 
-// Returns the string piece within `value` that is a valid cookie value.
-std::string_view ValidStringPieceForValue(std::string_view value) {
-  std::string_view::iterator it = value.begin();
-  std::string_view::iterator end =
-      net::ParsedCookie::FindFirstTerminator(value);
-  std::string_view::iterator value_start;
-  std::string_view::iterator value_end;
-
-  net::ParsedCookie::ParseValue(&it, end, &value_start, &value_end);
-
-  return std::string_view(value_start, value_end);
-}
-
-// Returns the appropriate enum value (or nullopt) for a given cookie's initial
-// pair (i.e. its name and value). `had_token_value_separator` is whether there
-// was an "=" character between the name and value.
-std::optional<net::NamelessCookieLineParseType>
-GetNamelessParseTypeForInitialPair(std::string_view cookie_name,
-                                   std::string_view cookie_value,
-                                   bool had_token_value_separator) {
-  static constexpr auto kCookieAttributeNames =
-      base::MakeFixedFlatSet<std::string_view>({
-          kPathTokenName,
-          kDomainTokenName,
-          kExpiresTokenName,
-          kMaxAgeTokenName,
-          kSecureTokenName,
-          kHttpOnlyTokenName,
-          kSameSiteTokenName,
-          kPriorityTokenName,
-          kPartitionedTokenName,
-      });
-  static_assert(std::ranges::all_of(kCookieAttributeNames,
-                                    [](std::string_view str) constexpr {
-                                      return std::none_of(
-                                          str.begin(), str.end(),
-                                          base::IsAsciiUpper<char>);
-                                    }),
-                "Letters in cookie attribute names should be lowercase.");
-
-  if (!cookie_name.empty()) {
-    return std::nullopt;
+std::optional<NamelessCookieLineParseType> ToNamelessType(
+    ffi::NamelessType type) {
+  switch (type) {
+    case ffi::NamelessType::Unset:
+      return std::nullopt;
+    case ffi::NamelessType::BareToken:
+      return NamelessCookieLineParseType::kBareToken;
+    case ffi::NamelessType::BareTokenMatchingAttributeName:
+      return NamelessCookieLineParseType::kBareTokenMatchingAttributeName;
+    case ffi::NamelessType::EqualsPrecedingToken:
+      return NamelessCookieLineParseType::kEqualsPrecedingToken;
+    case ffi::NamelessType::NamelessWithAmbiguousValue:
+      return NamelessCookieLineParseType::kNamelessWithAmbiguousValue;
   }
-  if (had_token_value_separator) {
-    return cookie_value.contains('=')
-               ? net::NamelessCookieLineParseType::kNamelessWithAmbiguousValue
-               : net::NamelessCookieLineParseType::kEqualsPrecedingToken;
-  }
-  if (kCookieAttributeNames.contains(base::ToLowerASCII(cookie_value))) {
-    return net::NamelessCookieLineParseType::kBareTokenMatchingAttributeName;
-  }
-  return net::NamelessCookieLineParseType::kBareToken;
+  NOTREACHED();
 }
 
 }  // namespace
-
-namespace net {
 
 ParsedCookie::ParsedCookie(std::string_view cookie_line,
                            CookieInclusionStatus* status_out) {
@@ -186,13 +151,49 @@ ParsedCookie::ParsedCookie(std::string_view cookie_line,
   }
   *status_out = CookieInclusionStatus();
 
-  ParseTokenValuePairs(cookie_line, *status_out);
-  if (IsValid()) {
-    SetupAttributes();
-  } else {
+  const rust::Slice<const uint8_t> line = ToRustSlice(cookie_line);
+  std::array<ffi::PairSpan, kInlinePairs> inline_spans;
+  rust::Slice<ffi::PairSpan> spans(inline_spans.data(), inline_spans.size());
+  ffi::ParseOutcome outcome = ffi::parse_cookie_line(line, spans);
+  std::vector<ffi::PairSpan> heap_spans;
+  if (outcome.exclusion == ffi::Exclusion::NoExclusion &&
+      outcome.num_pairs > spans.size()) {
+    heap_spans.resize(outcome.num_pairs);
+    spans = rust::Slice<ffi::PairSpan>(heap_spans.data(), heap_spans.size());
+    outcome = ffi::parse_cookie_line(line, spans);
+  }
+
+  if (outcome.attribute_value_too_large) {
+    status_out->AddWarningReason(CookieInclusionStatus::WarningReason::
+                                     WARN_ATTRIBUTE_VALUE_EXCEEDS_MAX_SIZE);
+  }
+  nameless_parse_type_ = ToNamelessType(outcome.nameless_type);
+
+  if (outcome.exclusion != ffi::Exclusion::NoExclusion) {
+    AddExclusion(outcome.exclusion, *status_out);
     // Status should indicate exclusion if the resulting ParsedCookie is
     // invalid.
     CHECK(!status_out->IsInclude());
+    return;
+  }
+
+  CHECK_GT(outcome.num_pairs, 0u);
+  pairs_.reserve(outcome.num_pairs);
+  for (size_t i = 0; i < outcome.num_pairs; ++i) {
+    const ffi::PairSpan& span = spans[i];
+    auto& [name, value] = pairs_.emplace_back(
+        SubView(cookie_line, span.name_start, span.name_end),
+        SubView(cookie_line, span.value_start, span.value_end));
+    if (i == 0) {
+      continue;
+    }
+    // From RFC2109: "Attributes (names) (attr) are case-insensitive."
+    base::span<uint8_t> name_bytes = base::as_writable_byte_span(name);
+    ffi::ascii_lowercase_in_place(
+        rust::Slice<uint8_t>(name_bytes.data(), name_bytes.size()));
+    if (span.attribute < kNumAttributes) {
+      attribute_index_[span.attribute] = i;
+    }
   }
 }
 
@@ -203,16 +204,17 @@ bool ParsedCookie::IsValid() const {
 }
 
 std::pair<CookieSameSite, CookieSameSiteString> ParsedCookie::SameSite() const {
-  if (same_site_index_ != 0) {
-    return StringToCookieSameSite(pairs_[same_site_index_].second);
+  if (attribute_index_[kSameSite] != 0) {
+    return StringToCookieSameSite(pairs_[attribute_index_[kSameSite]].second);
   }
   return {CookieSameSite::UNSPECIFIED, CookieSameSiteString::kUnspecified};
 }
 
 CookiePriority ParsedCookie::Priority() const {
-  return (priority_index_ == 0)
+  return (attribute_index_[kPriority] == 0)
              ? COOKIE_PRIORITY_DEFAULT
-             : StringToCookiePriority(pairs_[priority_index_].second);
+             : StringToCookiePriority(
+                   pairs_[attribute_index_[kPriority]].second);
 }
 
 bool ParsedCookie::SetName(std::string_view name) {
@@ -241,8 +243,9 @@ bool ParsedCookie::SetName(std::string_view name) {
     return false;
   }
 
-  if (pairs_.empty())
+  if (pairs_.empty()) {
     pairs_.emplace_back("", "");
+  }
   pairs_[0].first = parsed_name;
 
   return true;
@@ -273,63 +276,76 @@ bool ParsedCookie::SetValue(std::string_view value) {
   if (!IsValidCookieNameValuePair(name, parsed_value)) {
     return false;
   }
-  if (pairs_.empty())
+  if (pairs_.empty()) {
     pairs_.emplace_back("", "");
+  }
   pairs_[0].second = parsed_value;
 
   return true;
 }
 
 bool ParsedCookie::SetPath(std::string_view path) {
-  return SetString(&path_index_, kPathTokenName, path);
+  return SetString(kPath, kPathTokenName, path);
 }
 
 bool ParsedCookie::SetDomain(std::string_view domain) {
-  return SetString(&domain_index_, kDomainTokenName, domain);
+  return SetString(kDomain, kDomainTokenName, domain);
 }
 
 bool ParsedCookie::SetExpires(std::string_view expires) {
-  return SetString(&expires_index_, kExpiresTokenName, expires);
+  return SetString(kExpires, kExpiresTokenName, expires);
 }
 
 bool ParsedCookie::SetMaxAge(std::string_view maxage) {
-  return SetString(&maxage_index_, kMaxAgeTokenName, maxage);
+  return SetString(kMaxAge, kMaxAgeTokenName, maxage);
 }
 
 bool ParsedCookie::SetIsSecure(bool is_secure) {
-  return SetBool(&secure_index_, kSecureTokenName, is_secure);
+  return SetBool(kSecure, kSecureTokenName, is_secure);
 }
 
 bool ParsedCookie::SetIsHttpOnly(bool is_http_only) {
-  return SetBool(&httponly_index_, kHttpOnlyTokenName, is_http_only);
+  return SetBool(kHttpOnly, kHttpOnlyTokenName, is_http_only);
 }
 
 bool ParsedCookie::SetSameSite(std::string_view same_site) {
-  return SetString(&same_site_index_, kSameSiteTokenName, same_site);
+  return SetString(kSameSite, kSameSiteTokenName, same_site);
 }
 
 bool ParsedCookie::SetPriority(std::string_view priority) {
-  return SetString(&priority_index_, kPriorityTokenName, priority);
+  return SetString(kPriority, kPriorityTokenName, priority);
 }
 
 bool ParsedCookie::SetIsPartitioned(bool is_partitioned) {
-  return SetBool(&partitioned_index_, kPartitionedTokenName, is_partitioned);
+  return SetBool(kPartitioned, kPartitionedTokenName, is_partitioned);
 }
 
 std::string ParsedCookie::ToCookieLine() const {
+  // We should always print the value of the first pair (see
+  // crbug.com/977619). After it, attributes that are flags have no value.
+  auto has_value = [&](size_t i) {
+    const std::string& name = pairs_[i].first;
+    return i == 0 || (name != kSecureTokenName && name != kHttpOnlyTokenName &&
+                      name != kPartitionedTokenName);
+  };
+  // Size the output exactly, so that it is allocated once.
+  size_t size = 0;
+  for (size_t i = 0; i < pairs_.size(); ++i) {
+    size += (i ? 2 : 0) + pairs_[i].first.size() +
+            (has_value(i) ? 1 + pairs_[i].second.size() : 0);
+  }
   std::string out;
-  for (auto it = pairs_.begin(); it != pairs_.end(); ++it) {
-    if (!out.empty())
+  out.reserve(size);
+  for (size_t i = 0; i < pairs_.size(); ++i) {
+    // Like before, the separator is left out while the output is empty, which
+    // only happens after a first pair with an empty name and value.
+    if (!out.empty()) {
       out.append("; ");
-    out.append(it->first);
-    // Determine whether to emit the pair's value component. We should always
-    // print it for the first pair(see crbug.com/977619). After the first pair,
-    // we need to consider whether the name component is a special token.
-    if (it == pairs_.begin() ||
-        (it->first != kSecureTokenName && it->first != kHttpOnlyTokenName &&
-         it->first != kPartitionedTokenName)) {
+    }
+    out.append(pairs_[i].first);
+    if (has_value(i)) {
       out.append("=");
-      out.append(it->second);
+      out.append(pairs_[i].second);
     }
   }
   return out;
@@ -338,13 +354,7 @@ std::string ParsedCookie::ToCookieLine() const {
 // static
 std::string_view::iterator ParsedCookie::FindFirstTerminator(
     std::string_view s) {
-  std::string_view::iterator end = s.end();
-  size_t term_pos = s.find_first_of(kTerminator);
-  if (term_pos != std::string_view::npos) {
-    // We found a character we should treat as an end of string.
-    end = s.begin() + term_pos;
-  }
-  return end;
+  return s.begin() + ffi::find_first_terminator(ToRustSlice(s));
 }
 
 // static
@@ -353,34 +363,16 @@ bool ParsedCookie::ParseToken(std::string_view::iterator* it,
                               std::string_view::iterator* token_start,
                               std::string_view::iterator* token_end) {
   DCHECK(it && token_start && token_end);
-  std::string_view::iterator token_real_end;
-
-  // Seek past any whitespace before the "token" (the name).
-  // token_start should point at the first character in the token
-  if (SeekPast(it, end, kWhitespace))
+  const std::string_view::iterator begin = *it;
+  const ffi::ParsedRange token =
+      ffi::parse_token(ToRustSlice(std::string_view(begin, end)));
+  if (!token.found) {
+    *it = end;
     return false;  // No token, whitespace or empty.
-  *token_start = *it;
-
-  // Seek over the token, to the token separator.
-  // token_real_end should point at the token separator, i.e. '='.
-  // If it == end after the seek, we probably have a token-value.
-  SeekTo(it, end, kTokenSeparator);
-  token_real_end = *it;
-
-  // Ignore any whitespace between the token and the token separator.
-  // token_end should point after the last interesting token character,
-  // pointing at either whitespace, or at '=' (and equal to token_real_end).
-  if (*it != *token_start) {  // We could have an empty token name.
-    --(*it);                  // Go back before the token separator.
-    // Skip over any whitespace to the first non-whitespace character.
-    SeekBackPast(it, *token_start, kWhitespace);
-    // Point after it.
-    ++(*it);
   }
-  *token_end = *it;
-
-  // Seek us back to the end of the token.
-  *it = token_real_end;
+  *token_start = begin + token.start;
+  *token_end = begin + token.end;
+  *it = begin + token.next;
   return true;
 }
 
@@ -390,103 +382,43 @@ void ParsedCookie::ParseValue(std::string_view::iterator* it,
                               std::string_view::iterator* value_start,
                               std::string_view::iterator* value_end) {
   DCHECK(it && value_start && value_end);
-
-  // Seek past any whitespace that might be in-between the token and value.
-  SeekPast(it, end, kWhitespace);
-  // value_start should point at the first character of the value.
-  *value_start = *it;
-
-  // Just look for ';' to terminate ('=' allowed).
-  // We can hit the end, maybe they didn't terminate.
-  SeekToCharacter(it, end, kValueSeparator);
-
-  // Will point at the ; separator or the end.
-  *value_end = *it;
-
-  // Ignore any unwanted whitespace after the value.
-  if (*value_end != *value_start) {  // Could have an empty value
-    --(*value_end);
-    // Skip over any whitespace to the first non-whitespace character.
-    SeekBackPast(value_end, *value_start, kWhitespace);
-    // Point after it.
-    ++(*value_end);
-  }
+  const std::string_view::iterator begin = *it;
+  const ffi::ParsedRange value =
+      ffi::parse_value(ToRustSlice(std::string_view(begin, end)));
+  *value_start = begin + value.start;
+  *value_end = begin + value.end;
+  *it = begin + value.next;
 }
 
 // static
 std::string_view ParsedCookie::ParseTokenString(std::string_view token) {
-  std::string_view::iterator it = token.begin();
-  std::string_view::iterator end = FindFirstTerminator(token);
-
-  std::string_view::iterator token_start, token_end;
-  if (ParseToken(&it, end, &token_start, &token_end))
-    return std::string_view(token_start, token_end);
-  return std::string_view();
+  const ffi::ParsedRange r = ffi::parse_token_string(ToRustSlice(token));
+  return SubView(token, r.start, r.end);
 }
 
 // static
 std::string_view ParsedCookie::ParseValueString(std::string_view value) {
-  return ValidStringPieceForValue(value);
+  const ffi::ParsedRange r = ffi::parse_value_string(ToRustSlice(value));
+  return SubView(value, r.start, r.end);
 }
 
 // static
 bool ParsedCookie::ValueMatchesParsedValue(std::string_view value) {
-  // ValidStringPieceForValue() returns a valid substring of |value|.
-  // If |value| can be fully parsed the result will have the same length
-  // as |value|.
-  return ValidStringPieceForValue(value).length() == value.length();
+  // ParseValueString() returns a substring of `value`. If `value` can be
+  // fully parsed the result will have the same length as `value`.
+  return ParseValueString(value).length() == value.length();
 }
 
 // static
 bool ParsedCookie::IsValidCookieName(std::string_view name) {
-  // IsValidCookieName() returns whether a string matches the following
-  // grammar:
-  //
-  // cookie-name       = *cookie-name-octet
-  // cookie-name-octet = %x20-3A / %x3C / %x3E-7E / %x80-FF
-  //                       ; octets excluding CTLs, ";", and "="
-  //
-  // This can be used to determine whether cookie names and cookie attribute
-  // names contain any invalid characters.
-  //
-  // Note that RFC6265bis section 4.1.1 suggests a stricter grammar for
-  // parsing cookie names, but we choose to allow a wider range of characters
-  // than what's allowed by that grammar (while still conforming to the
-  // requirements of the parsing algorithm defined in section 5.2).
-  //
-  // For reference, see:
-  //  - https://crbug.com/238041
-  for (char i : name) {
-    if (HttpUtil::IsControlChar(i) || i == ';' || i == '=')
-      return false;
-  }
-  return true;
+  // See is_valid_cookie_name() in parsed_cookie_core.rs for the grammar.
+  return ffi::is_valid_cookie_name(ToRustSlice(name));
 }
 
 // static
 bool ParsedCookie::IsValidCookieValue(std::string_view value) {
-  // IsValidCookieValue() returns whether a string matches the following
-  // grammar:
-  //
-  // cookie-value       = *cookie-value-octet
-  // cookie-value-octet = %x20-3A / %x3C-7E / %x80-FF
-  //                       ; octets excluding CTLs and ";"
-  //
-  // This can be used to determine whether cookie values contain any invalid
-  // characters.
-  //
-  // Note that RFC6265bis section 4.1.1 suggests a stricter grammar for
-  // parsing cookie values, but we choose to allow a wider range of characters
-  // than what's allowed by that grammar (while still conforming to the
-  // requirements of the parsing algorithm defined in section 5.2).
-  //
-  // For reference, see:
-  //  - https://crbug.com/238041
-  for (char i : value) {
-    if (HttpUtil::IsControlChar(i) || i == ';')
-      return false;
-  }
-  return true;
+  // See is_valid_cookie_value() in parsed_cookie_core.rs for the grammar.
+  return ffi::is_valid_cookie_value(ToRustSlice(value));
 }
 
 // static
@@ -506,41 +438,15 @@ bool ParsedCookie::IsValidCookieNameValuePair(
     std::string_view name,
     std::string_view value,
     CookieInclusionStatus* status_out) {
-  // Ignore cookies with neither name nor value.
-  if (name.empty() && value.empty()) {
-    if (status_out != nullptr) {
-      status_out->AddExclusionReason(
-          CookieInclusionStatus::ExclusionReason::EXCLUDE_NO_COOKIE_CONTENT);
-    }
-    // TODO(crbug.com/40189703) Note - if the exclusion reasons change to no
-    // longer be the same, we'll need to not return right away and evaluate all
-    // of the checks.
-    return false;
+  const ffi::Exclusion exclusion =
+      ffi::validate_name_value_pair(ToRustSlice(name), ToRustSlice(value));
+  if (exclusion == ffi::Exclusion::NoExclusion) {
+    return true;
   }
-
-  // Enforce a length limit for name + value per RFC6265bis.
-  base::CheckedNumeric<size_t> name_value_pair_size = name.size();
-  name_value_pair_size += value.size();
-  if (!name_value_pair_size.IsValid() ||
-      (name_value_pair_size.ValueOrDie() > kMaxCookieNamePlusValueSize)) {
-    if (status_out != nullptr) {
-      status_out->AddExclusionReason(
-          CookieInclusionStatus::ExclusionReason::
-              EXCLUDE_NAME_VALUE_PAIR_EXCEEDS_MAX_SIZE);
-    }
-    return false;
+  if (status_out != nullptr) {
+    AddExclusion(exclusion, *status_out);
   }
-
-  // Ignore Set-Cookie directives containing control characters. See
-  // http://crbug.com/238041.
-  if (!IsValidCookieName(name) || !IsValidCookieValue(value)) {
-    if (status_out != nullptr) {
-      status_out->AddExclusionReason(
-          CookieInclusionStatus::ExclusionReason::EXCLUDE_DISALLOWED_CHARACTER);
-    }
-    return false;
-  }
-  return true;
+  return false;
 }
 
 bool ParsedCookie::ForEachAttribute(
@@ -555,163 +461,7 @@ bool ParsedCookie::ForEachAttribute(
   return true;
 }
 
-// Parse all token/value pairs and populate pairs_.
-void ParsedCookie::ParseTokenValuePairs(std::string_view cookie_line,
-                                        CookieInclusionStatus& status_out) {
-  pairs_.clear();
-
-  // Ok, here we go.  We should be expecting to be starting somewhere
-  // before the cookie line, not including any header name...
-  const std::string_view::iterator start = cookie_line.begin();
-  std::string_view::iterator it = start;
-
-  // TODO(erikwright): Make sure we're stripping \r\n in the network code.
-  // Then we can log any unexpected terminators.
-  const std::string_view::iterator end = FindFirstTerminator(cookie_line);
-
-  // Block cookies that were truncated by control characters.
-  if (end < cookie_line.end()) {
-    status_out.AddExclusionReason(
-        CookieInclusionStatus::ExclusionReason::EXCLUDE_DISALLOWED_CHARACTER);
-    return;
-  }
-
-  // Exit early for an empty cookie string.
-  if (it == end) {
-    status_out.AddExclusionReason(
-        CookieInclusionStatus::ExclusionReason::EXCLUDE_NO_COOKIE_CONTENT);
-    return;
-  }
-
-  for (size_t pair_num = 0; it != end; ++pair_num) {
-    std::pair<std::string, std::string> pair;
-
-    std::string_view::iterator token_start, token_end;
-    if (!ParseToken(&it, end, &token_start, &token_end)) {
-      // Allow first token to be treated as empty-key if unparsable
-      if (pair_num != 0)
-        break;
-
-      // If parsing failed, start the value parsing at the very beginning.
-      token_start = start;
-    }
-
-    bool had_token_value_separator = false;
-    if (it == end || *it != '=') {
-      // We have a token-value, we didn't have any token name.
-      if (pair_num == 0) {
-        // For the first time around, we want to treat single values
-        // as a value with an empty name. (Mozilla bug 169091).
-        // IE seems to also have this behavior, ex "AAA", and "AAA=10" will
-        // set 2 different cookies, and setting "BBB" will then replace "AAA".
-        pair.first = "";
-        // Rewind to the beginning of what we thought was the token name,
-        // and let it get parsed as a value.
-        it = token_start;
-      } else {
-        // Any not-first attribute we want to treat a value as a
-        // name with an empty value...  This is so something like
-        // "secure;" will get parsed as a Token name, and not a value.
-        pair.first = std::string(token_start, token_end);
-      }
-    } else {
-      // We have a TOKEN=VALUE.
-      pair.first = std::string(token_start, token_end);
-      ++it;  // Skip past the '='.
-      had_token_value_separator = true;
-    }
-
-    // OK, now try to parse a value.
-    std::string_view::iterator value_start, value_end;
-    ParseValue(&it, end, &value_start, &value_end);
-
-    // OK, we're finished with a Token/Value.
-    pair.second = std::string(value_start, value_end);
-
-    bool ignore_pair = false;
-    if (pair_num == 0) {
-      if (!IsValidCookieNameValuePair(pair.first, pair.second, &status_out)) {
-        pairs_.clear();
-        break;
-      }
-    } else {
-      // From RFC2109: "Attributes (names) (attr) are case-insensitive."
-      pair.first = base::ToLowerASCII(pair.first);
-
-      // Attribute names have the same character set limitations as cookie
-      // names, but only a handful of values are allowed. We don't check that
-      // this attribute name is one of the allowed ones here, so just re-use
-      // the cookie name check.
-      if (!IsValidCookieName(pair.first)) {
-        status_out.AddExclusionReason(CookieInclusionStatus::ExclusionReason::
-                                          EXCLUDE_DISALLOWED_CHARACTER);
-        pairs_.clear();
-        break;
-      }
-
-      if (!CookieAttributeValueHasValidCharSet(pair.second)) {
-        // If the attribute value contains invalid characters, the whole
-        // cookie should be ignored.
-        status_out.AddExclusionReason(CookieInclusionStatus::ExclusionReason::
-                                          EXCLUDE_DISALLOWED_CHARACTER);
-        pairs_.clear();
-        break;
-      }
-
-      if (!CookieAttributeValueHasValidSize(pair.second)) {
-        // If the attribute value is too large, it should be ignored.
-        ignore_pair = true;
-        status_out.AddWarningReason(CookieInclusionStatus::WarningReason::
-                                        WARN_ATTRIBUTE_VALUE_EXCEEDS_MAX_SIZE);
-      }
-    }
-
-    if (!ignore_pair) {
-      pairs_.emplace_back(std::move(pair));
-
-      // Record enum for metrics on nameless cookies.
-      if (pair_num == 0) {
-        nameless_parse_type_ = GetNamelessParseTypeForInitialPair(
-            pairs_.back().first, pairs_.back().second,
-            had_token_value_separator);
-      }
-    }
-
-    // We've processed a token/value pair, we're either at the end of
-    // the string or a ValueSeparator like ';', which we want to skip.
-    if (it != end)
-      ++it;
-  }
-}
-
-void ParsedCookie::SetupAttributes() {
-  // We skip over the first token/value, the user supplied one.
-  for (size_t i = 1; i < pairs_.size(); ++i) {
-    if (pairs_[i].first == kPathTokenName) {
-      path_index_ = i;
-    } else if (pairs_[i].first == kDomainTokenName) {
-      domain_index_ = i;
-    } else if (pairs_[i].first == kExpiresTokenName) {
-      expires_index_ = i;
-    } else if (pairs_[i].first == kMaxAgeTokenName) {
-      maxage_index_ = i;
-    } else if (pairs_[i].first == kSecureTokenName) {
-      secure_index_ = i;
-    } else if (pairs_[i].first == kHttpOnlyTokenName) {
-      httponly_index_ = i;
-    } else if (pairs_[i].first == kSameSiteTokenName) {
-      same_site_index_ = i;
-    } else if (pairs_[i].first == kPriorityTokenName) {
-      priority_index_ = i;
-    } else if (pairs_[i].first == kPartitionedTokenName) {
-      partitioned_index_ = i;
-    } else {
-      /* some attribute we don't know or don't care about. */
-    }
-  }
-}
-
-bool ParsedCookie::SetString(size_t* index,
+bool ParsedCookie::SetString(AttributeIndex attribute,
                              std::string_view key,
                              std::string_view untrusted_value) {
   // This function should do equivalent input validation to the
@@ -727,44 +477,50 @@ bool ParsedCookie::SetString(size_t* index,
   // Inputs containing invalid characters or attribute value strings that are
   // too large should be ignored. Note that we check the attribute value size
   // after removing leading and trailing whitespace.
-  if (!CookieAttributeValueHasValidCharSet(untrusted_value))
+  if (!CookieAttributeValueHasValidCharSet(untrusted_value)) {
     return false;
+  }
 
   // Use the same whitespace trimming code as the constructor.
   std::string_view parsed_value = ParseValueString(untrusted_value);
 
-  if (!CookieAttributeValueHasValidSize(parsed_value))
+  if (!CookieAttributeValueHasValidSize(parsed_value)) {
     return false;
+  }
 
   if (parsed_value.empty()) {
-    ClearAttributePair(*index);
+    ClearAttributePair(attribute_index_[attribute]);
     return true;
   } else {
-    return SetAttributePair(index, key, parsed_value);
+    return SetAttributePair(attribute, key, parsed_value);
   }
 }
 
-bool ParsedCookie::SetBool(size_t* index, std::string_view key, bool value) {
+bool ParsedCookie::SetBool(AttributeIndex attribute,
+                           std::string_view key,
+                           bool value) {
   if (!value) {
-    ClearAttributePair(*index);
+    ClearAttributePair(attribute_index_[attribute]);
     return true;
   } else {
-    return SetAttributePair(index, key, std::string());
+    return SetAttributePair(attribute, key, std::string_view());
   }
 }
 
-bool ParsedCookie::SetAttributePair(size_t* index,
+bool ParsedCookie::SetAttributePair(AttributeIndex attribute,
                                     std::string_view key,
                                     std::string_view value) {
-  if (!HttpUtil::IsToken(key))
+  // `key` is always one of the k*TokenName constants above, all of which are
+  // valid tokens, so unlike before it is not checked at runtime.
+  if (!IsValid()) {
     return false;
-  if (!IsValid())
-    return false;
-  if (*index) {
-    pairs_[*index].second = value;
+  }
+  size_t& index = attribute_index_[attribute];
+  if (index) {
+    pairs_[index].second = value;
   } else {
     pairs_.emplace_back(key, value);
-    *index = pairs_.size() - 1;
+    index = pairs_.size() - 1;
   }
   return true;
 }
@@ -773,19 +529,13 @@ void ParsedCookie::ClearAttributePair(size_t index) {
   // The first pair (name/value of cookie at pairs_[0]) cannot be cleared.
   // Cookie attributes that don't have a value at the moment, are
   // represented with an index being equal to 0.
-  if (index == 0)
+  if (index == 0) {
     return;
-
-  size_t* indexes[] = {
-      &path_index_,      &domain_index_,   &expires_index_,
-      &maxage_index_,    &secure_index_,   &httponly_index_,
-      &same_site_index_, &priority_index_, &partitioned_index_};
-  for (size_t* attribute_index : indexes) {
-    if (*attribute_index == index)
-      *attribute_index = 0;
-    else if (*attribute_index > index)
-      --(*attribute_index);
   }
+
+  ffi::remove_attribute_index(
+      rust::Slice<size_t>(attribute_index_.data(), attribute_index_.size()),
+      index);
   pairs_.erase(pairs_.begin() + index);
 }
 

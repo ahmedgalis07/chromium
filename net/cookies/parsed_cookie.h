@@ -7,6 +7,8 @@
 
 #include <stddef.h>
 
+#include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -53,39 +55,39 @@ class NET_EXPORT ParsedCookie {
   const std::string& Value() const LIFETIME_BOUND { return pairs_[0].second; }
 
   std::optional<std::string_view> Path() const LIFETIME_BOUND {
-    if (path_index_ == 0) {
+    if (attribute_index_[kPath] == 0) {
       return std::nullopt;
     }
-    return pairs_[path_index_].second;
+    return pairs_[attribute_index_[kPath]].second;
   }
   // Note that Domain() may return the empty string; in the case of cookie_line
   // "domain=", Domain().has_value() will return true (as the empty string is an
   // acceptable domain value), and Domain().value() will be an empty string.
   std::optional<std::string_view> Domain() const LIFETIME_BOUND {
-    if (domain_index_ == 0) {
+    if (attribute_index_[kDomain] == 0) {
       return std::nullopt;
     }
-    return pairs_[domain_index_].second;
+    return pairs_[attribute_index_[kDomain]].second;
   }
   std::optional<std::string_view> Expires() const LIFETIME_BOUND {
-    if (expires_index_ == 0) {
+    if (attribute_index_[kExpires] == 0) {
       return std::nullopt;
     }
-    return pairs_[expires_index_].second;
+    return pairs_[attribute_index_[kExpires]].second;
   }
   std::optional<std::string_view> MaxAge() const LIFETIME_BOUND {
-    if (maxage_index_ == 0) {
+    if (attribute_index_[kMaxAge] == 0) {
       return std::nullopt;
     }
-    return pairs_[maxage_index_].second;
+    return pairs_[attribute_index_[kMaxAge]].second;
   }
-  bool IsSecure() const { return secure_index_ != 0; }
-  bool IsHttpOnly() const { return httponly_index_ != 0; }
+  bool IsSecure() const { return attribute_index_[kSecure] != 0; }
+  bool IsHttpOnly() const { return attribute_index_[kHttpOnly] != 0; }
   // Also spits out an enum value representing the string given as the SameSite
   // attribute value.
   std::pair<CookieSameSite, CookieSameSiteString> SameSite() const;
   CookiePriority Priority() const;
-  bool IsPartitioned() const { return partitioned_index_ != 0; }
+  bool IsPartitioned() const { return attribute_index_[kPartitioned] != 0; }
   std::optional<NamelessCookieLineParseType>
   NamelessCookieLineParseTypeForMetrics() const {
     return nameless_parse_type_;
@@ -181,22 +183,35 @@ class NET_EXPORT ParsedCookie {
       const;
 
  private:
-  void ParseTokenValuePairs(std::string_view cookie_line,
-                            CookieInclusionStatus& status_out);
-  void SetupAttributes();
+  // The attributes that have an index in `attribute_index_`. The order is
+  // shared with `Attribute` in parsed_cookie_core.rs.
+  enum AttributeIndex : size_t {
+    kPath,
+    kDomain,
+    kExpires,
+    kMaxAge,
+    kSecure,
+    kHttpOnly,
+    kSameSite,
+    kPriority,
+    kPartitioned,
+    kNumAttributes,
+  };
 
-  // Sets a key/value pair for a cookie. |index| has to point to one of the
-  // |*_index_| fields in ParsedCookie and is updated to the position where
-  // the key/value pair is set in |pairs_|. Accordingly, |key| has to correspond
-  // to the token matching |index|. If |value| contains invalid characters, the
-  // cookie parameter is not changed and the function returns false.
-  // If |value| is empty/false the key/value pair is removed.
-  bool SetString(size_t* index, std::string_view key, std::string_view value);
-  bool SetBool(size_t* index, std::string_view key, bool value);
+  // Sets a key/value pair for a cookie. `attribute` selects the index in
+  // `attribute_index_`, which is updated to the position where the key/value
+  // pair is set in `pairs_`. Accordingly, `key` has to correspond to the token
+  // matching `attribute`. If `value` contains invalid characters, the cookie
+  // parameter is not changed and the function returns false. If `value` is
+  // empty/false the key/value pair is removed.
+  bool SetString(AttributeIndex attribute,
+                 std::string_view key,
+                 std::string_view value);
+  bool SetBool(AttributeIndex attribute, std::string_view key, bool value);
 
   // Helper function for SetString and SetBool handling the case that the
   // key/value pair shall not be removed.
-  bool SetAttributePair(size_t* index,
+  bool SetAttributePair(AttributeIndex attribute,
                         std::string_view key,
                         std::string_view value);
 
@@ -205,17 +220,10 @@ class NET_EXPORT ParsedCookie {
   void ClearAttributePair(size_t index);
 
   std::vector<std::pair<std::string, std::string>> pairs_;
-  // These will default to 0, but that should never be valid since the
-  // 0th index is the user supplied cookie name/value, not an attribute.
-  size_t path_index_ = 0;
-  size_t domain_index_ = 0;
-  size_t expires_index_ = 0;
-  size_t maxage_index_ = 0;
-  size_t secure_index_ = 0;
-  size_t httponly_index_ = 0;
-  size_t same_site_index_ = 0;
-  size_t priority_index_ = 0;
-  size_t partitioned_index_ = 0;
+  // Position in `pairs_` of each attribute, by `AttributeIndex`. 0 means the
+  // attribute is not set, since the 0th pair is the user supplied cookie
+  // name/value, not an attribute.
+  std::array<size_t, kNumAttributes> attribute_index_ = {};
   // Records information for metrics on cookie lines parsed as nameless cookies.
   // Not recorded for cookies whose name/value are set explicitly via SetName()
   // or SetValue().
