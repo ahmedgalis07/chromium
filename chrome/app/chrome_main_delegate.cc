@@ -12,6 +12,7 @@
 #include <variant>
 
 #include "base/base_paths.h"
+#include "base/base_switches.h"
 #include "base/check.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
@@ -89,6 +90,7 @@
 #include "printing/buildflags/buildflags.h"
 #include "services/tracing/public/cpp/stack_sampling/tracing_sampler_profiler.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/switches.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
 #include "ui/base/resource/scoped_startup_resource_bundle.h"
@@ -914,6 +916,59 @@ bool ShouldUseLocalMemoryForPersistentHistograms(
 }
 #endif  // !defined(BUILDING_CHROME_RENDERER)
 
+#if !defined(BUILDING_CHROME_RENDERER)
+// Appends `value` to a comma-separated switch, keeping any value the user
+// already passed (e.g. --js-flags or --disable-features).
+void AppendToCommaSeparatedSwitch(base::CommandLine& command_line,
+                                  const char* name,
+                                  std::string_view value) {
+  std::string current = command_line.GetSwitchValueASCII(name);
+  if (!current.empty()) {
+    current += ',';
+  }
+  current += value;
+  command_line.RemoveSwitch(name);
+  command_line.AppendSwitchASCII(name, current);
+}
+
+// Expands --low-memory-mode into the individual switches that shrink memory
+// use. Runs in the browser process before the FeatureList is created and
+// before any child is launched, so the switches reach every process that
+// copies them (renderer, GPU). Each item is something Chromium already
+// supports; this only bundles them for desktop.
+void ApplyLowMemoryMode(base::CommandLine& command_line) {
+  if (!command_line.HasSwitch(switches::kLowMemoryMode)) {
+    return;
+  }
+
+  // Treat this machine as low-end. Among other things this:
+  //  - simulates 512 MB of RAM, which caps renderer processes at 3 and sizes
+  //    the V8 heap limits for a small device (gin::IsolateHolder);
+  //  - turns off the spare renderer and prerendering;
+  //  - shrinks Blink, raster and tile memory budgets and enables
+  //    partial low-end paths across the codebase (~50 call sites).
+  if (!command_line.HasSwitch(switches::kEnableLowEndDeviceMode)) {
+    command_line.AppendSwitch(switches::kEnableLowEndDeviceMode);
+  }
+
+  // Tabs on the same site share one renderer instead of one each.
+  if (!command_line.HasSwitch(::switches::kProcessPerSite)) {
+    command_line.AppendSwitch(::switches::kProcessPerSite);
+  }
+
+  // The back/forward cache keeps whole pages (DOM + JS heap) alive after
+  // navigating away.
+  if (!command_line.HasSwitch(::switches::kDisableBackForwardCache)) {
+    command_line.AppendSwitch(::switches::kDisableBackForwardCache);
+  }
+
+  // Prefer smaller code and heap over peak JS speed. This does not disable
+  // the optimizing compilers, so CPU cost on JS-heavy sites stays moderate.
+  AppendToCommaSeparatedSwitch(command_line, blink::switches::kJavaScriptFlags,
+                               "--optimize-for-size");
+}
+#endif  // !defined(BUILDING_CHROME_RENDERER)
+
 }  // namespace
 
 #if BUILDFLAG(IS_ANDROID)
@@ -1313,6 +1368,9 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
 
 #if !defined(BUILDING_CHROME_RENDERER)
   const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
+  if (is_browser) {
+    ApplyLowMemoryMode(*base::CommandLine::ForCurrentProcess());
+  }
 #if BUILDFLAG(IS_WIN)
   if (is_browser) {
     CHECK(!command_line.HasSwitch(switches::kChildModuleVersion));

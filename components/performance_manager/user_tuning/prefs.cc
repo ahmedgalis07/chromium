@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "base/base_switches.h"
+#include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/json/values_util.h"
 #include "base/values.h"
@@ -29,15 +31,24 @@ bool IsForceForegroundPriorityForAllTabsEnabled(PrefService* pref_service) {
 }
 
 void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
+  // With --low-memory-mode, Memory Saver defaults to on and aggressive. A
+  // value the user picked in Settings still wins over these defaults.
+  const bool low_memory_mode =
+      base::CommandLine::ForCurrentProcess()->HasSwitch(
+          switches::kLowMemoryMode);
   registry->RegisterBooleanPref(kMemorySaverModeEnabled, false);
   registry->RegisterIntegerPref(
       kMemorySaverModeTimeBeforeDiscardInMinutes,
       kDefaultMemorySaverModeTimeBeforeDiscardInMinutes);
   registry->RegisterIntegerPref(
-      kMemorySaverModeState, static_cast<int>(MemorySaverModeState::kDisabled));
+      kMemorySaverModeState,
+      static_cast<int>(low_memory_mode ? MemorySaverModeState::kEnabled
+                                       : MemorySaverModeState::kDisabled));
   registry->RegisterIntegerPref(
       kMemorySaverModeAggressiveness,
-      static_cast<int>(MemorySaverModeAggressiveness::kMedium));
+      static_cast<int>(low_memory_mode
+                           ? MemorySaverModeAggressiveness::kAggressive
+                           : MemorySaverModeAggressiveness::kMedium));
 #if !BUILDFLAG(IS_ANDROID)
   registry->RegisterIntegerPref(
       kBatterySaverModeState,
