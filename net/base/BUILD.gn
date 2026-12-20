@@ -80,9 +80,26 @@ source_set("registry_controlled_domains") {
     "//net/base/registry_controlled_domains",
   ]
   deps = [
+    ":ip_address_rust",
     "//base",
     "//url",
   ]
+}
+
+# Rust implementation of the logic behind ip_address.h: IP literal parsing and
+# formatting, address classification, masks, prefixes, CIDR and DNS64. The
+# logic is in ip_address_core.rs, which has no FFI dependencies;
+# ip_address_rust.rs is the cxx bridge.
+rust_static_library("ip_address_rust") {
+  visibility = [ ":registry_controlled_domains" ]
+  allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
+  crate_root = "ip_address_rust.rs"
+  sources = [
+    "ip_address_core.rs",
+    "ip_address_rust.rs",
+  ]
+  cxx_bindings = [ "ip_address_rust.rs" ]
+  build_native_rust_unit_tests = true
 }
 
 source_set("filename_util_shim") {

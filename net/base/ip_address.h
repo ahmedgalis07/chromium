@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "base/check_op.h"
@@ -158,6 +159,13 @@ constexpr bool ParseIPLiteralToBytes(std::string_view ip_literal,
   return family == url::CanonHostInfo::IPV4;
 }
 
+// Same result as ParseIPLiteralToBytes(), implemented in Rust
+// (ip_address_core.rs). It parses in place, without building a bracketed copy
+// of IPv6 literals. `bytes` holds the address on success; on failure its
+// contents are unspecified.
+NET_EXPORT bool ParseIPLiteralToBytesAtRuntime(std::string_view ip_literal,
+                                               IPAddressBytes* bytes);
+
 }  // namespace internal
 
 // Represent an IP address. Has built-in support for IPv4 and IPv6 addresses,
@@ -277,7 +285,13 @@ class NET_EXPORT IPAddress {
   // that |this->empty()| and |!this->IsValid()|.
   [[nodiscard]] constexpr bool AssignFromIPLiteral(
       std::string_view ip_literal) {
-    bool success = internal::ParseIPLiteralToBytes(ip_literal, &ip_address_);
+    // Constant evaluation needs the constexpr C++ parser; at runtime the Rust
+    // one is used. Both accept exactly the same inputs.
+    bool success =
+        std::is_constant_evaluated()
+            ? internal::ParseIPLiteralToBytes(ip_literal, &ip_address_)
+            : internal::ParseIPLiteralToBytesAtRuntime(ip_literal,
+                                                       &ip_address_);
     if (!success) {
       ip_address_.Resize(0);
     }
