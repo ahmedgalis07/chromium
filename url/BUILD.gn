@@ -56,7 +56,6 @@ component("url") {
     "url_features.cc",
     "url_features.h",
     "url_file.h",
-    "url_parse_file.cc",
     "url_parse_internal.h",
     "url_util.cc",
     "url_util.h",
@@ -65,7 +64,11 @@ component("url") {
 
   defines = [ "IS_URL_IMPL" ]
 
-  deps = []
+  deps = [
+    ":url_parse_rust",
+    ":url_parse_rust_callbacks",
+    "//third_party/rust/cxx/v1:lib",
+  ]
 
   public_deps = [
     "//base",
@@ -441,6 +444,37 @@ if (!is_cronet_build && target_os == "android") {
       configs += [ "//third_party/jdk" ]
     }
   }
+}
+
+# Rust implementation of the URL parser behind url_parse.h (formerly
+# third_party/mozilla/url_parse.cc and url_parse_file.cc). The logic is in the
+# url_parse_core crate, which has no FFI dependencies and its own native unit
+# tests; url_parse_rust is the cxx bridge. Linked into :url, which keeps the
+# C++ API and supplies the scheme registry lookup the bridge calls back into.
+rust_static_library("url_parse_core") {
+  visibility = [ ":*" ]
+  crate_root = "third_party/mozilla/url_parse_core.rs"
+  sources = [ "third_party/mozilla/url_parse_core.rs" ]
+  build_native_rust_unit_tests = true
+}
+
+rust_static_library("url_parse_rust") {
+  visibility = [ ":url" ]
+  allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
+  crate_root = "third_party/mozilla/url_parse_rust.rs"
+  sources = [ "third_party/mozilla/url_parse_rust.rs" ]
+  cxx_bindings = [ "third_party/mozilla/url_parse_rust.rs" ]
+  deps = [ ":url_parse_core" ]
+  cxx_deps = [ ":url_parse_rust_callbacks" ]
+}
+
+# The declarations of the C++ functions that url_parse_rust calls back into.
+# They are defined in :url (url_parse.cc); this separate target avoids a
+# dependency cycle.
+source_set("url_parse_rust_callbacks") {
+  visibility = [ ":*" ]
+  public = [ "third_party/mozilla/url_parse_rust_callbacks.h" ]
+  public_deps = [ "//third_party/rust/cxx/v1:lib" ]
 }
 
 # Provides FFI bindings for Chromium's C++ URL types (specifically GURL and
