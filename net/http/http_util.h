@@ -328,7 +328,7 @@ class NET_EXPORT HttpUtil {
     // header name and values.
     bool GetNext();
 
-    void Reset() { lines_.Reset(); }
+    void Reset() { pos_ = 0; }
 
     size_t name_begin() const { return name_begin_; }
     size_t name_end() const { return name_end_; }
@@ -348,8 +348,11 @@ class NET_EXPORT HttpUtil {
     // The full set of input headers.
     const std::string_view headers_;
 
-    // Tokenizer over `headers_`.
-    base::StringViewTokenizer lines_;
+    // Any of these bytes ends a line.
+    const std::string line_delimiters_;
+
+    // Where the next line starts, relative to the start of `headers_`.
+    size_t pos_ = 0;
 
     // Start/end of the corresponding fields, relative to the start of
     // `headers_`.
@@ -358,6 +361,8 @@ class NET_EXPORT HttpUtil {
     size_t values_begin_ = 0;
     size_t values_end_ = 0;
   };
+
+  class NameValuePairsIterator;
 
   // Iterates over delimited values in an HTTP header.  HTTP LWS is
   // automatically trimmed from the resulting values.
@@ -392,12 +397,20 @@ class NET_EXPORT HttpUtil {
     size_t value_end() const { return value_end_; }
 
    private:
+    // Steps this iterator itself, in the same call that parses each value.
+    friend class HttpUtil::NameValuePairsIterator;
+
     // The original input value.
     std::string_view values_;
 
+    char delimiter_;
+
     bool ignore_empty_values_;
 
-    base::StringViewTokenizer tokenizer_;
+    // Tokenizer state: where the next token or delimiter starts, and whether
+    // it is a delimiter. Matches base::StringTokenizer with quote char '"'.
+    size_t pos_ = 0u;
+    bool pos_is_delimiter_ = true;
 
     // These internally track the range of the current value withint `values_`,
     // to can provide begin/end indices for the current value for
@@ -464,11 +477,6 @@ class NET_EXPORT HttpUtil {
     std::string_view raw_value() const LIFETIME_BOUND { return value_; }
 
    private:
-    // Attempts to parse `name_value_pair`, populating `name_`, `value_`, and
-    // `unquoted_value_`. returns false on failure. On failure, the caller
-    // should clear those values, to ensure consistent behavior.
-    bool ParseNameValuePair(std::string_view name_value_pair);
-
     HttpUtil::ValuesIterator props_;
     bool valid_ = true;
 
