@@ -270,6 +270,19 @@ impl<'a> Out<'a> {
         self.len = len;
     }
 
+    /// Inserts `bytes` at `pos`, moving what follows. `pos` must be at most
+    /// `len()`.
+    pub fn insert(&mut self, pos: usize, bytes: &[u8]) {
+        let old_len = self.len;
+        self.len += bytes.len();
+        if self.overflow || self.len > self.buf.len() {
+            self.overflow = true;
+            return;
+        }
+        self.buf.copy_within(pos..old_len, pos + bytes.len());
+        self.buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+    }
+
     /// Output written since `from`. Truncated (and so meaningless) after an
     /// overflow; callers that read back only rely on it when the run will be
     /// kept, which an overflowed run never is.
@@ -382,7 +395,7 @@ fn is_slash_or_backslash(c: u32) -> bool {
 /// Mirrors `url::DecodeEscaped()`: if `spec[*i]` (a '%') starts a valid
 /// `%XX` sequence, returns its value and moves `*i` to the last hex digit.
 #[inline]
-fn decode_escaped<T: Unit>(spec: &[T], i: &mut usize) -> Option<u8> {
+pub fn decode_escaped<T: Unit>(spec: &[T], i: &mut usize) -> Option<u8> {
     if *i + 3 > spec.len() {
         return None;
     }
@@ -416,7 +429,7 @@ fn is_dot<T: Unit>(spec: &[T]) -> usize {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn utf8_encode(cp: u32, buf: &mut [u8; 4]) -> &[u8] {
+pub fn utf8_encode(cp: u32, buf: &mut [u8; 4]) -> &[u8] {
     if cp <= 0x7F {
         buf[0] = cp as u8;
         &buf[..1]

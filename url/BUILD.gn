@@ -463,19 +463,32 @@ rust_static_library("url_canon_core") {
   build_native_rust_unit_tests = true
 }
 
+# Relative URL resolution (url_canon_relative.cc) and the string helpers of
+# url_util.cc. Also FFI-free, with native unit tests.
+rust_static_library("url_util_core") {
+  visibility = [ ":*" ]
+  crate_root = "url_util_core.rs"
+  sources = [ "url_util_core.rs" ]
+  build_native_rust_unit_tests = true
+  deps = [ ":url_canon_core" ]
+}
+
 rust_static_library("url_canon_rust") {
   visibility = [ ":url" ]
   allow_unsafe = true  # Needed for FFI that underpins the `cxx` crate.
   crate_root = "url_canon_rust.rs"
   sources = [ "url_canon_rust.rs" ]
   cxx_bindings = [ "url_canon_rust.rs" ]
-  deps = [ ":url_canon_core" ]
+  deps = [
+    ":url_canon_core",
+    ":url_util_core",
+  ]
   cxx_deps = [ ":url_canon_rust_idn" ]
 }
 
-# The declaration of the C++ function that url_canon_rust calls back into. It
-# is defined in :url (url_canon_rust_support.cc); this separate target avoids
-# a dependency cycle.
+# The declarations of the C++ functions that url_canon_rust calls back into
+# (IDN conversion and the scheme registry). They are defined in :url
+# (url_canon_rust_support.cc); this separate target avoids a dependency cycle.
 source_set("url_canon_rust_idn") {
   visibility = [ ":*" ]
   public = [ "url_canon_rust_idn.h" ]
