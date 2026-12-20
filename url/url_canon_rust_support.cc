@@ -4,9 +4,12 @@
 
 #include "url/url_canon_rust_support.h"
 
+#include <string_view>
+
 #include "url/url_canon.h"
 #include "url/url_canon_rust_idn.h"
 #include "url/url_features.h"
+#include "url/url_util.h"
 
 namespace url::canon_rust {
 
@@ -40,6 +43,11 @@ bool IdnToAscii(rust::Slice<const uint16_t> source, rust::Vec<uint16_t>& out) {
     out.push_back(static_cast<uint16_t>(c));
   }
   return true;
+}
+
+bool SchemeIsStandard(rust::Slice<const uint8_t> scheme) {
+  return IsStandard(std::string_view(
+      reinterpret_cast<const char*>(scheme.data()), scheme.size()));
 }
 
 }  // namespace url::canon_rust

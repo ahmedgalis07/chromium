@@ -16,8 +16,9 @@
 #include "base/compiler_specific.h"
 #include "base/no_destructor.h"
 #include "base/strings/string_util.h"
-#include "base/strings/utf_string_conversions.h"
 #include "url/url_canon_internal.h"
+#include "url/url_canon_rust.rs.h"
+#include "url/url_canon_rust_support.h"
 #include "url/url_constants.h"
 #include "url/url_features.h"
 #include "url/url_file.h"
@@ -173,7 +174,13 @@ inline bool DoCompareSchemeComponent(std::basic_string_view<CHAR> spec,
                                      const char* compare_to) {
   if (component.is_empty())
     return compare_to[0] == 0;  // When component is empty, match empty scheme.
-  return base::EqualsCaseInsensitiveASCII(component.AsViewOn(spec), compare_to);
+  const auto scheme = canon_rust::ToRust(component.AsViewOn(spec));
+  const auto compare = canon_rust::ToRust(std::string_view(compare_to));
+  if constexpr (sizeof(CHAR) == 1) {
+    return canon_rust::scheme_equals8(scheme, compare);
+  } else {
+    return canon_rust::scheme_equals16(scheme, compare);
+  }
 }
 
 // Returns true and sets |type| to the SchemeType of the given scheme
@@ -223,22 +230,20 @@ template <typename CHAR>
 bool DoFindAndCompareScheme(std::basic_string_view<CHAR> str,
                             const char* compare,
                             Component* found_scheme) {
-  // Before extracting scheme, canonicalize the URL to remove any whitespace.
-  // This matches the canonicalization done in DoCanonicalize function.
-  STACK_UNINITIALIZED RawCanonOutputT<CHAR> whitespace_buffer;
-  std::basic_string_view<CHAR> spec =
-      RemoveUrlWhitespace(str, &whitespace_buffer, nullptr);
-
-  Component our_scheme;
-  if (!ExtractScheme(spec, &our_scheme)) {
-    // No scheme.
-    if (found_scheme)
-      *found_scheme = Component();
-    return false;
+  // The scheme is found as if whitespace had been removed from the URL, as
+  // DoCanonicalize() does, but without copying it.
+  canon_rust::SchemeResult result;
+  if constexpr (sizeof(CHAR) == 1) {
+    result = canon_rust::find_and_compare_scheme8(
+        canon_rust::ToRust(str), canon_rust::ToRust(std::string_view(compare)));
+  } else {
+    result = canon_rust::find_and_compare_scheme16(
+        canon_rust::ToRust(str), canon_rust::ToRust(std::string_view(compare)));
   }
-  if (found_scheme)
-    *found_scheme = our_scheme;
-  return DoCompareSchemeComponent(spec, our_scheme, compare);
+  if (found_scheme) {
+    *found_scheme = canon_rust::FromRust(result.scheme);
+  }
+  return result.matches;
 }
 
 template <typename CHAR>
@@ -331,27 +336,27 @@ bool DoResolveRelative(std::string_view base_spec,
       RemoveUrlWhitespace(in_relative, &whitespace_buffer,
                           &output_parsed->potentially_dangling_markup);
 
-  bool base_is_authority_based = false;
-  bool base_is_hierarchical = false;
-  if (base_spec.data() && base_parsed.scheme.is_nonempty()) {
-    size_t after_scheme = base_parsed.scheme.end() + 1;  // Skip past the colon.
-    size_t num_slashes =
-        CountConsecutiveSlashesOrBackslashes(base_spec, after_scheme);
-    base_is_authority_based = num_slashes > 1;
-    base_is_hierarchical = num_slashes > 0;
+  // Rust decides whether `relative` is relative to the base (as
+  // IsRelativeUrl() does) and classifies the base.
+  canon_rust::RelativeResult kind;
+  if constexpr (sizeof(CHAR) == 1) {
+    kind = canon_rust::classify_relative8(
+        canon_rust::ToRust(base_spec), canon_rust::ToRust(base_parsed.scheme),
+        base_parsed.has_opaque_path, canon_rust::ToRust(relative));
+  } else {
+    kind = canon_rust::classify_relative16(
+        canon_rust::ToRust(base_spec), canon_rust::ToRust(base_parsed.scheme),
+        base_parsed.has_opaque_path, canon_rust::ToRust(relative));
   }
-
-  bool is_hierarchical_base =
-      base_parsed.scheme.is_nonempty() && !base_parsed.has_opaque_path;
-
-  bool is_relative;
-  Component relative_component;
-  if (!IsRelativeUrl(base_spec, base_parsed, relative,
-                     (base_is_hierarchical || is_hierarchical_base),
-                     &is_relative, &relative_component)) {
+  if (!kind.ok) {
     // Error resolving.
     return false;
   }
+  const bool is_relative = kind.is_relative;
+  const Component relative_component = canon_rust::FromRust(kind.relative);
+  // The base has "scheme://".
+  const bool base_is_authority_based = kind.base_is_authority_based;
+  const bool is_hierarchical_base = kind.is_hierarchical_base;
 
   // Don't reserve buffer space here. Instead, reserve in DoCanonicalize and
   // ReserveRelativeURL, to enable more accurate buffer sizes.
@@ -375,10 +380,7 @@ bool DoResolveRelative(std::string_view base_spec,
     }
   } else if (is_relative) {
     // Relative, resolve and canonicalize.
-    bool file_base_scheme =
-        base_parsed.scheme.is_nonempty() &&
-        DoCompareSchemeComponent(base_spec, base_parsed.scheme, kFileScheme);
-    return ResolveRelativeUrl(base_spec, base_parsed, file_base_scheme,
+    return ResolveRelativeUrl(base_spec, base_parsed, kind.base_is_file,
                               relative, relative_component, charset_converter,
                               output, output_parsed);
   }
@@ -732,44 +734,13 @@ bool FindAndCompareScheme(std::u16string_view str,
 
 bool DomainIs(std::string_view canonical_host,
               std::string_view canonical_domain) {
-  if (canonical_host.empty() || canonical_domain.empty())
-    return false;
-
-  // If the host name ends with a dot but the input domain doesn't, then we
-  // ignore the dot in the host name.
-  size_t host_len = canonical_host.length();
-  if (canonical_host.back() == '.' && canonical_domain.back() != '.')
-    --host_len;
-
-  if (host_len < canonical_domain.length())
-    return false;
-
-  // |host_first_pos| is the start of the compared part of the host name, not
-  // start of the whole host name.
-  size_t host_first_pos = host_len - canonical_domain.length();
-
-  if (canonical_host.substr(host_first_pos, canonical_domain.length()) !=
-      canonical_domain) {
-    return false;
-  }
-
-  // Make sure there aren't extra characters in host before the compared part;
-  // if the host name is longer than the input domain name, then the character
-  // immediately before the compared part should be a dot. For example,
-  // www.google.com has domain "google.com", but www.iamnotgoogle.com does not.
-  if (canonical_domain[0] != '.' && host_len > canonical_domain.length() &&
-      canonical_host[host_first_pos - 1] != '.') {
-    return false;
-  }
-
-  return true;
+  return canon_rust::domain_is(canon_rust::ToRust(canonical_host),
+                               canon_rust::ToRust(canonical_domain));
 }
 
 bool HostIsIPAddress(std::string_view host) {
-  STACK_UNINITIALIZED url::RawCanonOutputT<char, 128> ignored_output;
-  url::CanonHostInfo host_info;
-  url::CanonicalizeIPAddress(host, &ignored_output, &host_info);
-  return host_info.IsIPAddress();
+  // Rust parses the address without writing its canonical form anywhere.
+  return canon_rust::host_is_ip_address(canon_rust::ToRust(host));
 }
 
 bool Canonicalize(std::string_view spec,
@@ -836,82 +807,37 @@ void DecodeUrlEscapeSequences(std::string_view input,
   if (input.empty()) {
     return;
   }
-
-  STACK_UNINITIALIZED RawCanonOutputT<char> unescaped_chars;
-  for (size_t i = 0; i < input.length(); i++) {
-    if (input[i] == '%') {
-      unsigned char ch;
-      if (DecodeEscaped(input, &i, &ch)) {
-        unescaped_chars.push_back(ch);
-      } else {
-        // Invalid escape sequence, copy the percent literal.
-        unescaped_chars.push_back('%');
-      }
-    } else {
-      // Regular non-escaped 8-bit character.
-      unescaped_chars.push_back(input[i]);
-    }
-  }
-
-  int output_initial_length = output->length();
-  // Convert that 8-bit to UTF-16. It's not clear IE does this at all to
-  // JavaScript URLs, but Firefox and Safari do.
-  size_t unescaped_length = unescaped_chars.length();
-  for (size_t i = 0; i < unescaped_length; i++) {
-    unsigned char uch = static_cast<unsigned char>(unescaped_chars.at(i));
-    if (uch < 0x80) {
-      // Non-UTF-8, just append directly
-      output->push_back(uch);
-    } else {
-      // next_ch will point to the last character of the decoded
-      // character.
-      size_t next_character = i;
-      base_icu::UChar32 code_point;
-      if (ReadUtfCharLossy(unescaped_chars.view(), &next_character,
-                           &code_point)) {
-        // Valid UTF-8 character, convert to UTF-16.
-        AppendUtf16Value(code_point, output);
-        i = next_character;
-      } else if (mode == DecodeUrlMode::kUtf8) {
-        DCHECK_EQ(code_point, 0xFFFD);
-        AppendUtf16Value(code_point, output);
-        i = next_character;
-      } else {
-        // If there are any sequences that are not valid UTF-8, we
-        // revert |output| changes, and promote any bytes to UTF-16. We
-        // copy all characters from the beginning to the end of the
-        // identified sequence.
-        output->set_length(output_initial_length);
-        for (size_t j = 0; j < unescaped_chars.length(); ++j)
-          output->push_back(static_cast<unsigned char>(unescaped_chars.at(j)));
-        break;
-      }
-    }
-  }
+  // Each unescaped byte gives at most one UTF-16 unit, so the output is never
+  // longer than the input: decode in place in one pass, without the buffer of
+  // unescaped bytes the C++ version used.
+  const size_t begin = output->length();
+  output->ReserveSizeIfNeeded(begin + input.size());
+  base::span<char16_t> tail = output->Span().subspan(begin);
+  const size_t len = canon_rust::decode_url_escape_sequences16(
+      canon_rust::ToRust(input), mode == DecodeUrlMode::kUtf8,
+      rust::Slice<uint16_t>(reinterpret_cast<uint16_t*>(tail.data()),
+                            tail.size()));
+  CHECK_LE(len, tail.size());
+  output->set_length(begin + len);
 }
 
 std::string DecodeUrlEscapeSequences(std::string_view input,
                                      DecodeUrlMode mode) {
-  RawCanonOutputW<1024> output;
-  DecodeUrlEscapeSequences(input, mode, &output);
-  return base::UTF16ToUTF8(output.view());
+  // Decodes straight to UTF-8 (the C++ version went through UTF-16).
+  RawCanonOutput<1024> output;
+  canon_rust::AppendWithRust(
+      output, input.size(), [&](rust::Slice<uint8_t> out) {
+        return canon_rust::decode_url_escape_sequences8(
+            canon_rust::ToRust(input), mode == DecodeUrlMode::kUtf8, out);
+      });
+  return std::string(output.view());
 }
 
 void EncodeUriComponent(std::string_view input, CanonOutput* output) {
-  if (output->capacity() - output->length() < input.length() * 3) {
-    size_t required_size = 0;
-    for (unsigned char c : input) {
-      required_size += IsComponentChar(c) ? 1 : 3;
-    }
-    output->ReserveSizeIfNeeded(output->length() + required_size);
-  }
-  for (unsigned char c : input) {
-    if (IsComponentChar(c)) {
-      output->push_back(c);
-    } else {
-      AppendEscapedChar(c, output);
-    }
-  }
+  canon_rust::AppendWithRust(
+      *output, input.size(), [&](rust::Slice<uint8_t> out) {
+        return canon_rust::encode_uri_component(canon_rust::ToRust(input), out);
+      });
 }
 
 std::string EncodeUriComponent(std::string_view input) {
@@ -935,15 +861,8 @@ bool CompareSchemeComponent(std::u16string_view spec,
 }
 
 bool HasInvalidUrlEscapeSequences(std::string_view input) {
-  for (size_t i = 0; i < input.size(); i++) {
-    if (input[i] == '%') {
-      unsigned char ch;
-      if (!DecodeEscaped(input, &i, &ch)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return canon_rust::has_invalid_url_escape_sequences(
+      canon_rust::ToRust(input));
 }
 
 bool IsAndroidWebViewHackEnabledScheme(std::string_view scheme) {

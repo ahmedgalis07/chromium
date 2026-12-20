@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 //! `cxx` bridge exposing the Rust URL component canonicalizers in
-//! `url_canon_core.rs` to the C++ in `url/url_canon_*.cc`.
+//! `url_canon_core.rs`, and the relative URL resolution and URL utilities in
+//! `url_util_core.rs`, to the C++ in `url/url_canon_*.cc` and
+//! `url/url_util.cc`.
 //!
 //! C++ owns all memory. Each function that writes output takes the writable
 //! tail of a `CanonOutput` buffer and returns how many bytes it wrote. A
@@ -44,6 +46,65 @@ mod ffi {
         kind: u8,
         value: usize,
         potentially_dangling_markup: bool,
+    }
+
+    /// Mirrors `url::Component`.
+    #[derive(Clone, Copy)]
+    struct Comp {
+        begin: i32,
+        len: i32,
+    }
+
+    /// The parts of the base URL's `url::Parsed` that resolution needs.
+    struct ResolveBase {
+        scheme: Comp,
+        host: Comp,
+        path: Comp,
+        query: Comp,
+        ref_: Comp,
+        /// `Parsed::Length()`.
+        length: i32,
+        /// `Parsed::CountCharactersBefore(Parsed::PATH, false)`.
+        before_path: i32,
+        has_inner_parsed: bool,
+        is_file: bool,
+    }
+
+    /// The result of `resolve_relative_url*()`. Components are in the
+    /// coordinates of the whole output; each replaces the base's only if its
+    /// `set_*` flag is true.
+    struct ResolveResult {
+        /// One of `kResolve*` in url_canon_rust_support.h.
+        action: u8,
+        success: bool,
+        set_path: bool,
+        path: Comp,
+        set_query: bool,
+        query: Comp,
+        set_ref: bool,
+        ref_: Comp,
+        /// For `kResolveNeedsQueryAndRef`: the query and ref to canonicalize,
+        /// in the coordinates of the relative part.
+        rel_query: Comp,
+        rel_ref: Comp,
+    }
+
+    struct RelativeResult {
+        /// False if the URL can't be resolved against the base.
+        ok: bool,
+        is_relative: bool,
+        /// The relative part of the input, when `is_relative`.
+        relative: Comp,
+        // Only set by `classify_relative*()`:
+        base_is_authority_based: bool,
+        is_hierarchical_base: bool,
+        base_is_file: bool,
+    }
+
+    struct SchemeResult {
+        found: bool,
+        scheme: Comp,
+        matches: bool,
     }
 
     extern "Rust" {
@@ -113,6 +174,74 @@ mod ffi {
         fn ipv6_address16(host: &[u16], out: &mut [u8], info: &mut HostInfo) -> usize;
         fn append_ipv4_address(address: &[u8], out: &mut [u8]) -> usize;
         fn append_ipv6_address(address: &[u8], out: &mut [u8]) -> usize;
+
+        // Relative URLs (url_canon_relative.cc).
+        fn is_relative_url8(
+            base: &[u8],
+            base_scheme: Comp,
+            input: &[u8],
+            hierarchical: bool,
+        ) -> RelativeResult;
+        fn is_relative_url16(
+            base: &[u8],
+            base_scheme: Comp,
+            input: &[u16],
+            hierarchical: bool,
+        ) -> RelativeResult;
+        /// `IsRelativeUrl()` plus the facts about the base that
+        /// `ResolveRelative()` needs.
+        fn classify_relative8(
+            base: &[u8],
+            base_scheme: Comp,
+            base_has_opaque_path: bool,
+            relative: &[u8],
+        ) -> RelativeResult;
+        fn classify_relative16(
+            base: &[u8],
+            base_scheme: Comp,
+            base_has_opaque_path: bool,
+            relative: &[u16],
+        ) -> RelativeResult;
+        /// `out_offset` is where `out` starts in the whole output.
+        fn resolve_relative_url8(
+            base_url: &[u8],
+            base: &ResolveBase,
+            relative: &[u8],
+            relative_component: Comp,
+            has_converter: bool,
+            features: u8,
+            out_offset: usize,
+            out: &mut [u8],
+            result: &mut ResolveResult,
+        ) -> usize;
+        fn resolve_relative_url16(
+            base_url: &[u8],
+            base: &ResolveBase,
+            relative: &[u16],
+            relative_component: Comp,
+            has_converter: bool,
+            features: u8,
+            out_offset: usize,
+            out: &mut [u8],
+            result: &mut ResolveResult,
+        ) -> usize;
+
+        // url_util.cc.
+        /// Case-insensitive comparison of a non-empty scheme with the
+        /// lower-case `compare_to`.
+        fn scheme_equals8(scheme: &[u8], compare_to: &[u8]) -> bool;
+        fn scheme_equals16(scheme: &[u16], compare_to: &[u8]) -> bool;
+        fn find_and_compare_scheme8(spec: &[u8], compare: &[u8]) -> SchemeResult;
+        fn find_and_compare_scheme16(spec: &[u16], compare: &[u8]) -> SchemeResult;
+        fn domain_is(canonical_host: &[u8], canonical_domain: &[u8]) -> bool;
+        fn host_is_ip_address(host: &[u8]) -> bool;
+        fn encode_uri_component(input: &[u8], out: &mut [u8]) -> usize;
+        fn has_invalid_url_escape_sequences(input: &[u8]) -> bool;
+        /// `DecodeUrlEscapeSequences()` to UTF-16. `out` must be at least
+        /// `input.len()` long, which is always enough.
+        fn decode_url_escape_sequences16(input: &[u8], utf8_only: bool, out: &mut [u16]) -> usize;
+        /// The same, to UTF-8.
+        fn decode_url_escape_sequences8(input: &[u8], utf8_only: bool, out: &mut [u8]) -> usize;
     }
 
     unsafe extern "C++" {
@@ -121,10 +250,18 @@ mod ffi {
         /// `url::IDNToASCII()`, which uses ICU. Appends to `out`.
         #[rust_name = "idn_to_ascii"]
         fn IdnToAscii(source: &[u16], out: &mut Vec<u16>) -> bool;
+
+        /// `url::IsStandard()`, which reads the scheme registry.
+        #[rust_name = "scheme_is_standard"]
+        fn SchemeIsStandard(scheme: &[u8]) -> bool;
     }
 }
 
-use ffi::{CanonResult, HostInfo, PortResult, WhitespaceResult};
+use ffi::{
+    CanonResult, Comp, HostInfo, PortResult, RelativeResult, ResolveBase, ResolveResult,
+    SchemeResult, WhitespaceResult,
+};
+use url_util_core::{Action, Component};
 
 fn mode(m: u8) -> CanonMode {
     match m {
@@ -348,4 +485,205 @@ fn append_ipv4_address(address: &[u8], out: &mut [u8]) -> usize {
 }
 fn append_ipv6_address(address: &[u8], out: &mut [u8]) -> usize {
     write(out, |o| url_canon_core::append_ipv6_address(address, o))
+}
+
+// ---------------------------------------------------------------------------
+// Relative URLs and url_util.cc (url_util_core.rs).
+// ---------------------------------------------------------------------------
+
+const WINDOWS: bool = cfg!(windows);
+
+impl From<Comp> for Component {
+    fn from(c: Comp) -> Self {
+        Component::new(c.begin, c.len)
+    }
+}
+
+impl From<Component> for Comp {
+    fn from(c: Component) -> Self {
+        Comp { begin: c.begin, len: c.len }
+    }
+}
+
+fn is_standard(scheme: &[u8]) -> bool {
+    !scheme.is_empty() && ffi::scheme_is_standard(scheme)
+}
+
+fn relative_result(relative: Option<Option<Component>>) -> RelativeResult {
+    RelativeResult {
+        ok: relative.is_some(),
+        is_relative: matches!(relative, Some(Some(_))),
+        relative: relative.flatten().unwrap_or(Component::INVALID).into(),
+        base_is_authority_based: false,
+        is_hierarchical_base: false,
+        base_is_file: false,
+    }
+}
+
+fn is_relative_url<T: Unit>(base: &[u8], scheme: Comp, input: &[T], hier: bool) -> RelativeResult {
+    let mut std = is_standard;
+    relative_result(url_util_core::is_relative_url(
+        base,
+        scheme.into(),
+        input,
+        hier,
+        &mut std,
+        WINDOWS,
+    ))
+}
+fn is_relative_url8(base: &[u8], scheme: Comp, input: &[u8], hier: bool) -> RelativeResult {
+    is_relative_url(base, scheme, input, hier)
+}
+fn is_relative_url16(base: &[u8], scheme: Comp, input: &[u16], hier: bool) -> RelativeResult {
+    is_relative_url(base, scheme, input, hier)
+}
+
+fn classify_relative<T: Unit>(
+    base: &[u8],
+    scheme: Comp,
+    opaque: bool,
+    rel: &[T],
+) -> RelativeResult {
+    let mut std = is_standard;
+    let kind =
+        url_util_core::classify_relative(base, scheme.into(), opaque, rel, &mut std, WINDOWS);
+    RelativeResult {
+        base_is_authority_based: kind.base_is_authority_based,
+        is_hierarchical_base: kind.is_hierarchical_base,
+        base_is_file: kind.base_is_file,
+        ..relative_result(kind.relative)
+    }
+}
+fn classify_relative8(base: &[u8], scheme: Comp, opaque: bool, rel: &[u8]) -> RelativeResult {
+    classify_relative(base, scheme, opaque, rel)
+}
+fn classify_relative16(base: &[u8], scheme: Comp, opaque: bool, rel: &[u16]) -> RelativeResult {
+    classify_relative(base, scheme, opaque, rel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_relative_url<T: Unit>(
+    base_url: &[u8],
+    base: &ResolveBase,
+    relative: &[T],
+    rel: Comp,
+    has_converter: bool,
+    f: u8,
+    out_offset: usize,
+    out: &mut [u8],
+    result: &mut ResolveResult,
+) -> usize {
+    let core_base = url_util_core::Base {
+        scheme: base.scheme.into(),
+        host: base.host.into(),
+        path: base.path.into(),
+        query: base.query.into(),
+        ref_: base.ref_.into(),
+        length: base.length,
+        before_path: base.before_path,
+        has_inner: base.has_inner_parsed,
+        is_file: base.is_file,
+    };
+    let mut o = Out::new(out, 0);
+    let r = url_util_core::resolve_relative_url(
+        base_url,
+        &core_base,
+        relative,
+        rel.into(),
+        has_converter,
+        features(f),
+        WINDOWS,
+        out_offset,
+        &mut o,
+    );
+    let (action, rel_query, rel_ref) = match r.action {
+        Action::Done => (0, Component::INVALID, Component::INVALID),
+        Action::NeedsQueryAndRef { query, ref_ } => (1, query, ref_),
+        Action::AbsoluteFile => (2, Component::INVALID, Component::INVALID),
+        Action::RelativeHost => (3, Component::INVALID, Component::INVALID),
+    };
+    *result = ResolveResult {
+        action,
+        success: r.success,
+        set_path: r.set_path,
+        path: r.path.into(),
+        set_query: r.set_query,
+        query: r.query.into(),
+        set_ref: r.set_ref,
+        ref_: r.ref_.into(),
+        rel_query: rel_query.into(),
+        rel_ref: rel_ref.into(),
+    };
+    o.finish()
+}
+#[allow(clippy::too_many_arguments)]
+fn resolve_relative_url8(
+    base_url: &[u8],
+    base: &ResolveBase,
+    relative: &[u8],
+    rel: Comp,
+    has_converter: bool,
+    f: u8,
+    out_offset: usize,
+    out: &mut [u8],
+    result: &mut ResolveResult,
+) -> usize {
+    resolve_relative_url(base_url, base, relative, rel, has_converter, f, out_offset, out, result)
+}
+#[allow(clippy::too_many_arguments)]
+fn resolve_relative_url16(
+    base_url: &[u8],
+    base: &ResolveBase,
+    relative: &[u16],
+    rel: Comp,
+    has_converter: bool,
+    f: u8,
+    out_offset: usize,
+    out: &mut [u8],
+    result: &mut ResolveResult,
+) -> usize {
+    resolve_relative_url(base_url, base, relative, rel, has_converter, f, out_offset, out, result)
+}
+
+fn scheme_equals8(scheme: &[u8], compare_to: &[u8]) -> bool {
+    url_util_core::eq_ignore_ascii_case(scheme, compare_to)
+}
+fn scheme_equals16(scheme: &[u16], compare_to: &[u8]) -> bool {
+    url_util_core::eq_ignore_ascii_case(scheme, compare_to)
+}
+
+fn find_and_compare_scheme<T: Unit>(spec: &[T], compare: &[u8]) -> SchemeResult {
+    let (scheme, matches) = url_util_core::find_and_compare_scheme(spec, compare);
+    SchemeResult {
+        found: scheme.is_some(),
+        scheme: scheme.unwrap_or(Component::INVALID).into(),
+        matches,
+    }
+}
+fn find_and_compare_scheme8(spec: &[u8], compare: &[u8]) -> SchemeResult {
+    find_and_compare_scheme(spec, compare)
+}
+fn find_and_compare_scheme16(spec: &[u16], compare: &[u8]) -> SchemeResult {
+    find_and_compare_scheme(spec, compare)
+}
+
+fn domain_is(host: &[u8], domain: &[u8]) -> bool {
+    url_util_core::domain_is(host, domain)
+}
+fn host_is_ip_address(host: &[u8]) -> bool {
+    url_util_core::host_is_ip_address(host)
+}
+fn encode_uri_component(input: &[u8], out: &mut [u8]) -> usize {
+    write(out, |o| url_util_core::encode_uri_component(input, o))
+}
+fn has_invalid_url_escape_sequences(input: &[u8]) -> bool {
+    url_util_core::has_invalid_url_escape_sequences(input)
+}
+fn decode_url_escape_sequences16(input: &[u8], utf8_only: bool, out: &mut [u16]) -> usize {
+    let mut o = url_util_core::Out16::new(out);
+    url_util_core::decode_url_escape_sequences(input, utf8_only, &mut o);
+    o.finish()
+}
+fn decode_url_escape_sequences8(input: &[u8], utf8_only: bool, out: &mut [u8]) -> usize {
+    write(out, |o| url_util_core::decode_url_escape_sequences(input, utf8_only, o))
 }

@@ -20,6 +20,7 @@
 #include "base/containers/span.h"
 #include "third_party/rust/cxx/v1/cxx.h"
 #include "url/url_canon.h"
+#include "url/url_canon_rust.rs.h"
 
 namespace url::canon_rust {
 
@@ -27,6 +28,12 @@ namespace url::canon_rust {
 inline constexpr uint8_t kFeaturePreservePercentEncodedDotInPath = 1 << 0;
 inline constexpr uint8_t kFeatureNonSpecialLeadingSlashHandling = 1 << 1;
 inline constexpr uint8_t kFeatureDisallowSpaceInHost = 1 << 2;
+
+// `ResolveResult::action` values (see url_canon_rust.rs).
+inline constexpr uint8_t kResolveDone = 0;
+inline constexpr uint8_t kResolveNeedsQueryAndRef = 1;
+inline constexpr uint8_t kResolveAbsoluteFile = 2;
+inline constexpr uint8_t kResolveRelativeHost = 3;
 
 // The url_features.h flags that path and host canonicalization need, as
 // `kFeature*` bits.
@@ -44,6 +51,14 @@ inline uint8_t ToRust(CanonMode mode) {
       return 2;
   }
   return 0;
+}
+
+inline Comp ToRust(const Component& c) {
+  return Comp{c.begin, c.len};
+}
+
+inline Component FromRust(const Comp& c) {
+  return Component(c.begin, c.len);
 }
 
 inline rust::Slice<const uint8_t> ToRust(std::string_view s) {
