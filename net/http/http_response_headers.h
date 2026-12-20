@@ -36,6 +36,10 @@ class TimeDelta;
 
 namespace net {
 
+namespace http_response_headers_rust {
+struct ParsedHeader;
+}  // namespace http_response_headers_rust
+
 class HttpByteRange;
 
 enum ValidationType {
@@ -448,42 +452,31 @@ class NET_EXPORT HttpResponseHeaders
  private:
   friend class base::RefCountedThreadSafe<HttpResponseHeaders>;
 
-  class HeaderSet;
-
-  // The members of this structure point into raw_headers_.
-  struct ParsedHeader;
+  // The members of this structure point into raw_headers_. It is defined by
+  // the Rust bridge (http_response_headers_rust.rs), which reads `parsed_`
+  // in place.
+  using ParsedHeader = http_response_headers_rust::ParsedHeader;
   typedef std::vector<ParsedHeader> HeaderList;
-
-  struct CacheControlFreshnessDirectives {
-    // Whether the 'immutable' directive is present.
-    bool immutable = false;
-    // Whether the 'must-revalidate' directive is present
-    bool must_revalidate = false;
-    // Value of the 'max-age' directive in seconds, if present
-    std::optional<base::TimeDelta> max_age;
-    // Value of the 'stale-while-revalidate' directive in seconds, if present
-    std::optional<base::TimeDelta> stale_while_revalidate;
-  };
 
   ~HttpResponseHeaders();
 
   // Initializes from the given raw headers.
   void Parse(std::string_view raw_input);
 
-  // Helper function for ParseStatusLine.
-  // Tries to extract the "HTTP/X.Y" from a status line formatted like:
-  //    HTTP/1.1 200 OK
-  // with line_begin and end pointing at the begin and end of this line.  If the
-  // status line is malformed, returns HttpVersion(0,0).
-  static HttpVersion ParseVersion(std::string_view line);
+  // Re-indexes `raw_headers_` after it was rewritten in place, keeping its
+  // (already normalized) status line. The only status line change re-parsing
+  // could make is HTTP/0.9 becoming HTTP/1.0 once there are headers, so that
+  // is the only one made here.
+  void Reindex();
 
-  // Tries to extract the status line from a header block, given the first
-  // line of said header block.  If the status line is malformed, we'll
-  // construct a valid one.  Example input:
-  //    HTTP/1.1 200 OK
-  // with line_begin and end pointing at the begin and end of this line.
-  // Output will be a normalized version of this.
-  void ParseStatusLine(std::string_view line, bool has_headers);
+  // Replaces `raw_headers_` with `raw_headers`, which must start with a
+  // normalized status line, and re-indexes.
+  void AdoptAndReindex(std::string raw_headers);
+
+  // Fills `parsed_` with exactly as many entries as `index` reports. `index`
+  // writes into the span it is given and returns how many entries there are.
+  template <typename IndexFn>
+  void FillParsed(IndexFn index);
 
   // Find the header in our list (case-insensitive) starting with |parsed_| at
   // index |from|.  Returns string::npos if not found.
@@ -496,56 +489,6 @@ class NET_EXPORT HttpResponseHeaders
   std::optional<base::TimeDelta> GetCacheControlHeaderValueForTesting(
       const std::string_view directive) const;
 
-  // Add header->value pair(s) to our list. The value will be split into
-  // multiple values if it contains unquoted commas. Values are all offsets
-  // within `raw_headers`, which is passed explicitly so this can be called from
-  // inside `raw_headers_.resize_and_overwrite()`.
-  void AddHeaderContainingCommas(size_t name_begin,
-                                 size_t name_end,
-                                 size_t value_begin,
-                                 size_t value_end,
-                                 std::string_view raw_headers);
-
-  // Add to `parsed_` given the fields of a ParsedHeader object when the header
-  // value is not split on commas. Values are all offsets within `raw_headers_`.
-  void AddHeaderNotContainingCommas(size_t name_begin,
-                                    size_t name_end,
-                                    size_t value_begin,
-                                    size_t value_end);
-
-  // Replaces the current headers with the merged version of `raw_headers` and
-  // the current headers without the headers in `headers_to_remove`. Note that
-  // `headers_to_remove` are removed from the current headers (before the
-  // merge), not after the merge.
-  // `raw_headers` is a std::string, not a const reference to a std::string,
-  // to avoid a potentially excessive copy.
-  void MergeWithHeaders(std::string raw_headers,
-                        const HeaderSet& headers_to_remove);
-
-  // Adds the values from any 'cache-control: no-cache="foo,bar"' headers.
-  void AddNonCacheableHeaders(HeaderSet* header_names) const;
-
-  // Checks if the response contains Cache-Control directives that restrict
-  // caching. Specifically checks for the presence of "no-cache" or "no-store"
-  // directives. It true if either "no-cache" or "no-store" directive is present
-  // in any Cache-Control header, false otherwise.
-  bool HasCacheRestriction() const;
-
-  // Parses Cache-Control headers to extract directives related to response
-  // freshness. Processes "immutable", "must-revalidate", "max-age", and
-  // "stale-while-revalidate" directives, which control how long a cached
-  // response can be considered fresh and whether it can be used while
-  // asynchronously revalidating in the background.
-  CacheControlFreshnessDirectives ParseCacheControlDirectivesForFreshness()
-      const;
-
-  // Parses the numeric value from a Cache-Control directive that expects
-  // a non-negative integer value (e.g., "max-age=600" or
-  // "stale-while-revalidate=300"). parameter directive_size The length of the
-  // directive name including the equals sign. parameter value The complete
-  // directive string (e.g., "max-age=600"). or not a valid sequence of digits.
-  std::optional<base::TimeDelta> ParseSeconds(std::string_view value) const;
-
   // Shorthand for `std::string_view(raw_headers_).substr(begin, end - begin)`.
   std::string_view subrange(size_t begin, size_t end) const;
 
@@ -556,24 +499,6 @@ class NET_EXPORT HttpResponseHeaders
   // Returns the name/value using `raw_headers_` and indices from `parsed`.
   std::string_view header_name(const ParsedHeader& parsed) const;
   std::string_view header_value(const ParsedHeader& parsed) const;
-
-  // Adds the set of header names that contain cookie values.
-  static void AddSensitiveHeaders(HeaderSet* header_names);
-
-  // Adds the set of rfc2616 hop-by-hop response headers.
-  static void AddHopByHopHeaders(HeaderSet* header_names);
-
-  // Adds the set of challenge response headers.
-  static void AddChallengeHeaders(HeaderSet* header_names);
-
-  // Adds the set of cookie response headers.
-  static void AddCookieHeaders(HeaderSet* header_names);
-
-  // Adds the set of content range response headers.
-  static void AddHopContentRangeHeaders(HeaderSet* header_names);
-
-  // Adds the set of transport security state headers.
-  static void AddSecurityStateHeaders(HeaderSet* header_names);
 
   // We keep a list of ParsedHeader objects.  These tell us where to locate the
   // header-value pairs within raw_headers_.

@@ -10,8 +10,8 @@
 #include "net/http/http_response_headers.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <ranges>
 #include <string_view>
@@ -27,24 +27,19 @@
 #include "base/pickle.h"
 #include "base/strings/escape.h"
 #include "base/strings/strcat.h"
-#include "base/strings/string_number_conversions.h"
-#include "base/strings/string_split.h"
-#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
 #include "base/values.h"
 #include "net/base/features.h"
-#include "net/base/parse_number.h"
 #include "net/http/http_byte_range.h"
 #include "net/http/http_log_util.h"
+#include "net/http/http_response_headers_rust.rs.h"
 #include "net/http/http_status_code.h"
 #include "net/http/http_util.h"
 #include "net/http/structured_headers.h"
 #include "net/log/net_log_capture_mode.h"
 #include "net/log/net_log_values.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
-#include "third_party/abseil-cpp/absl/strings/ascii.h"
 
 using base::Time;
 
@@ -54,84 +49,9 @@ namespace net {
 
 namespace {
 
-// These headers are RFC 2616 hop-by-hop headers;
-// not to be stored by caches.
-const char* const kHopByHopResponseHeaders[] = {
-  "connection",
-  "proxy-connection",
-  "keep-alive",
-  "trailer",
-  "transfer-encoding",
-  "upgrade"
-};
-
-// These headers are challenge response headers;
-// not to be stored by caches.
-const char* const kChallengeResponseHeaders[] = {
-  "www-authenticate",
-  "proxy-authenticate"
-};
-
-// These headers are cookie setting headers;
-// not to be stored by caches or disclosed otherwise.
-const char* const kCookieResponseHeaders[] = {
-  "set-cookie",
-  "set-cookie2",
-  "clear-site-data",
-};
-
-// By default, do not cache Strict-Transport-Security.
-// This avoids erroneously re-processing it on page loads from cache ---
-// it is defined to be valid only on live and error-free HTTPS connections.
-const char* const kSecurityStateHeaders[] = {
-  "strict-transport-security",
-};
-
-// These response headers are not copied from a 304/206 response to the cached
-// response headers.  This list is based on Mozilla's nsHttpResponseHead.cpp.
-const char* const kNonUpdatedHeaders[] = {
-    "connection",
-    "proxy-connection",
-    "keep-alive",
-    "www-authenticate",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "content-location",
-    "content-md5",
-    "etag",
-    "content-encoding",
-    "content-range",
-    "content-type",
-    "content-length",
-    "x-frame-options",
-    "x-xss-protection",
-};
-
-// Some header prefixes mean "Don't copy this header from a 304 response.".
-// Rather than listing all the relevant headers, we can consolidate them into
-// this list:
-const char* const kNonUpdatedHeaderPrefixes[] = {
-  "x-content-",
-  "x-webkit-"
-};
+namespace rs = http_response_headers_rust;
 
 constexpr char kActivateStorageAccessHeader[] = "activate-storage-access";
-
-bool ShouldUpdateHeader(std::string_view name) {
-  for (const auto* header : kNonUpdatedHeaders) {
-    if (base::EqualsCaseInsensitiveASCII(name, header))
-      return false;
-  }
-  for (const auto* prefix : kNonUpdatedHeaderPrefixes) {
-    if (base::StartsWith(name, prefix, base::CompareCase::INSENSITIVE_ASCII))
-      return false;
-  }
-  return true;
-}
 
 // Annotates a lambda indicating it should always be inlined.
 // TODO(ricea): Move to base/compiler_specific.h.
@@ -159,76 +79,89 @@ ALWAYS_INLINE void CheckDoesNotHaveEmbeddedNulls(std::string_view str) {
   CHECK(!HasEmbeddedNulls(str));
 }
 
-ALWAYS_INLINE void RemoveLeadingSpaces(std::string_view* s) {
-  s->remove_prefix(std::min(s->find_first_not_of(' '), s->size()));
+rs::Bytes RustBytes(std::string_view s) {
+  return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
 }
 
-// Parses `status` for response code and status text. Returns the response code,
-// and appends the response code and trimmed status text preceded by a space to
-// `append_to`. For example, given the input " 404 Not found " would return 404
-// and append " 404 Not found" to `append_to`. The odd calling convention is
-// necessary to avoid extra copies in the implementation of
-// HttpResponseHeaders::ParseStatusLine().
-int ParseStatus(std::string_view status, std::string& append_to) {
-  // Skip whitespace. Tabs are not skipped, for backwards compatibility.
-  RemoveLeadingSpaces(&status);
-
-  auto first_non_digit = std::ranges::find_if(
-      status, [](char c) { return !base::IsAsciiDigit(c); });
-
-  if (first_non_digit == status.begin()) {
-    DVLOG(1) << "missing response status number; assuming 200";
-    append_to.append(" 200");
-    return HTTP_OK;
-  }
-
-  const std::string_view code(status.begin(), first_non_digit);
-  append_to.push_back(' ');
-  append_to.append(code);
-  int response_code = -1;
-  // For backwards compatibility, overlarge response codes are permitted.
-  // base::StringToInt will clamp the value to INT_MAX.
-  base::StringToInt(code, &response_code);
-  CHECK_GE(response_code, 0);
-
-  status.remove_prefix(first_non_digit - status.begin());
-
-  // Skip whitespace. Tabs are not skipped, as before.
-  RemoveLeadingSpaces(&status);
-
-  // Trim trailing whitespace. Tabs are not trimmed.
-  const size_t last_non_space_pos = status.find_last_not_of(' ');
-  if (last_non_space_pos != std::string_view::npos) {
-    status.remove_suffix(status.size() - last_non_space_pos - 1);
-  }
-
-  if (status.empty()) {
-    return response_code;
-  }
-
-  CheckDoesNotHaveEmbeddedNulls(status);
-
-  append_to.push_back(' ');
-  append_to.append(status);
-  return response_code;
+rs::Headers RustHeaders(std::string_view raw,
+                        const std::vector<rs::ParsedHeader>& parsed) {
+  return {reinterpret_cast<const uint8_t*>(raw.data()), raw.size(),
+          parsed.data(), parsed.size()};
 }
+
+rs::Out RustOut(base::span<uint8_t> s) {
+  return {s.data(), s.size()};
+}
+
+rs::Out RustOut(std::string& s) {
+  return {reinterpret_cast<uint8_t*>(s.data()), s.size()};
+}
+
+rs::ParsedOut RustOut(base::span<rs::ParsedHeader> s) {
+  return {s.data(), s.size()};
+}
+
+// Whether `s` points into `buffer`, so that rewriting `buffer` in place would
+// change it.
+bool PointsInto(std::string_view s, const std::string& buffer) {
+  const auto p = reinterpret_cast<uintptr_t>(s.data());
+  const auto b = reinterpret_cast<uintptr_t>(buffer.data());
+  return p >= b && p < b + buffer.size();
+}
+
+bool IsContinuation(const rs::ParsedHeader& parsed) {
+  return parsed.name_begin == parsed.name_end;
+}
+
+// The pieces of a normalized status line after "HTTP/x.y", as views into the
+// line that `status` was parsed from. See `rs::StatusLine`.
+struct StatusPieces {
+  StatusPieces(const rs::StatusLine& status, std::string_view line) {
+    switch (status.kind) {
+      case rs::StatusKind::MissingStatus:
+        DVLOG(1) << "missing response status; assuming 200 OK";
+        code = " 200 OK";
+        break;
+      case rs::StatusKind::MissingCode:
+        DVLOG(1) << "missing response status number; assuming 200";
+        code = " 200";
+        break;
+      case rs::StatusKind::Code:
+        // The leading space is the one just before the code in a normalized
+        // line; `code_begin` is never 0 for a full status line, but is for a
+        // Builder's status, so it is written separately.
+        code = line.substr(status.code_begin,
+                           status.code_end - status.code_begin);
+        space_before_code = true;
+        text = line.substr(status.text_begin,
+                           status.text_end - status.text_begin);
+        CheckDoesNotHaveEmbeddedNulls(text);
+        break;
+    }
+  }
+
+  size_t size() const {
+    return space_before_code + code.size() + (text.empty() ? 0 : 1 + text.size());
+  }
+
+  template <typename Write, typename WriteChar>
+  void WriteTo(Write write, WriteChar write_char) const {
+    if (space_before_code) {
+      write_char(' ');
+    }
+    write(code);
+    if (!text.empty()) {
+      write_char(' ');
+      write(text);
+    }
+  }
+
+  std::string_view code;
+  std::string_view text;
+  bool space_before_code = false;
+};
 
 }  // namespace
-
-struct HttpResponseHeaders::ParsedHeader {
-  // A header "continuation" contains only a subsequent value for the
-  // preceding header.  (Header values are comma separated.)
-  bool is_continuation() const { return name_begin == name_end; }
-
-  // Provided for use in HttpResponseHeaders::StrictlyEquals(), which is only
-  // used in testing.
-  bool operator==(const ParsedHeader&) const = default;
-
-  size_t name_begin;
-  size_t name_end;
-  size_t value_begin;
-  size_t value_end;
-};
 
 //-----------------------------------------------------------------------------
 
@@ -245,9 +178,6 @@ scoped_refptr<HttpResponseHeaders> HttpResponseHeaders::Builder::Build() {
   return base::MakeRefCounted<HttpResponseHeaders>(BuilderPassKey(), version_,
                                                    status_, headers_);
 }
-
-class HttpResponseHeaders::HeaderSet : public absl::flat_hash_set<std::string> {
-};
 
 HttpResponseHeaders::HttpResponseHeaders(std::string_view raw_input)
     : response_code_(-1) {
@@ -285,20 +215,15 @@ HttpResponseHeaders::HttpResponseHeaders(
   // This must match the behaviour of Parse(). We don't use Parse() because
   // avoiding the overhead of parsing is the point of this constructor.
 
-  std::string formatted_status;
-  response_code_ = ParseStatus(status, formatted_status);
+  const rs::StatusLine parsed_status = rs::parse_status(RustBytes(status));
+  response_code_ = parsed_status.response_code;
+  const StatusPieces status_pieces(parsed_status, status);
 
   // First calculate how big the output will be so that we can allocate the
   // right amount of memory.
   size_t expected_size = 8;  // "HTTP/x.x"
-  expected_size += formatted_status.size();
+  expected_size += status_pieces.size();
   expected_size += 2;  // "\0\0" (status line terminator + trailing terminator)
-  size_t expected_parsed_size = 0;
-
-  // Track which headers (by index) have a comma in the value. Since bools are
-  // only 1 byte, we can afford to put 100 of them on the stack and avoid
-  // allocating more memory 99.9% of the time.
-  absl::InlinedVector<bool, 100> header_contains_comma(headers.size());
   // Index rather than using a range-based for loop because
   // `base::CheckedContiguousIterator` `operator==` fails to inline on 32-bit
   // Android builds (`-Os`).
@@ -308,14 +233,13 @@ HttpResponseHeaders::HttpResponseHeaders(
     expected_size += 1;  // ":"
     expected_size += value.size();
     expected_size += 1;  // "\0"
-    // It's okay if we over-estimate the size of `parsed_`, so treat all ','
-    // characters as if they might split the value to avoid parsing the value
-    // carefully here.
-    const size_t comma_count = std::ranges::count(value, ',');
-    expected_parsed_size += comma_count + 1;
-    header_contains_comma[i] = comma_count > 0;
   }
-  parsed_.reserve(expected_parsed_size);
+  // `parsed_` holds 32-bit offsets.
+  CHECK_LE(expected_size, std::numeric_limits<uint32_t>::max());
+
+  // The offset of each header line's colon, for the Rust indexer. Header
+  // names are not parsed again, since they can be anything the caller passed.
+  absl::InlinedVector<uint32_t, 40> colons(headers.size());
 
   // Now fill in the output.
   const uint16_t major = version.major_value();
@@ -348,60 +272,44 @@ HttpResponseHeaders::HttpResponseHeaders(
       ++pos;
     };
 
-    // Cache `formatted_status` in a `string_view` so the compiler knows writes
-    // through `char* p` cannot alias its size, and prove upfront that all 6
-    // status-line writes fit so the compiler eliminates their individual
-    // `CHECK`s.
-    const std::string_view formatted_status_view = formatted_status;
-    CHECK_LE(9u, n);
-    CHECK_LE(formatted_status_view.size(), n - 9);
     write_str("HTTP/");
     write_char('0' + major);
     write_char('.');
     write_char('0' + minor);
-    write_str(formatted_status_view);
+    status_pieces.WriteTo(write_str, write_char);
     write_char('\0');
 
     for (size_t index = 0; index < headers.size(); ++index) {
       // Copy `headers[index]` by value so writes through `char* p` cannot alias
-      // `key` or `value`, and use `CHECK_LT` to prove room for `key:` and
-      // `value\0` without unsigned overflow so the compiler can fold the
-      // per-write and `substr()` bounds checks.
+      // `key` or `value`.
       const auto [key, value] = headers[index];
       CHECK_LE(pos, n);
       CHECK_LT(key.size(), n - pos);
       const size_t name_begin = pos;
       write_str(key);
-      const size_t name_end = pos;
+      colons[index] = static_cast<uint32_t>(pos);
       write_char(':');
       CHECK_LT(value.size(), n - pos);
-      size_t values_begin = pos;
       write_str(value);
-      size_t values_end = pos;
       // Check `key:value` together to halve the number of `memchr()` calls.
       ALWAYS_INLINE_CALL CheckDoesNotHaveEmbeddedNulls(
-          raw_headers_view.substr(name_begin, values_end - name_begin));
+          raw_headers_view.substr(name_begin, pos - name_begin));
       write_char('\0');
-      // The HTTP/2 standard disallows header values starting or ending with
-      // whitespace (RFC 9113 8.2.1). Hopefully the same is also true of
-      // HTTP/3.
-      // TODO(crbug.com/40282642): Validate that our implementations
-      // actually enforce this constraint and change this TrimLWS() to a
-      // DCHECK.
-      HttpUtil::TrimLWS(raw_headers_view, values_begin, values_end);
-      if (header_contains_comma[index]) {
-        AddHeaderContainingCommas(name_begin, name_end, values_begin,
-                                  values_end, raw_headers_view);
-      } else {
-        AddHeaderNotContainingCommas(name_begin, name_end, values_begin,
-                                     values_end);
-      }
     }
     write_char('\0');
     CHECK_EQ(pos, n);
     return n;
   });
-  DCHECK_LE(parsed_.size(), expected_parsed_size);
+
+  // The HTTP/2 standard disallows header values starting or ending with
+  // whitespace (RFC 9113 8.2.1). Hopefully the same is also true of HTTP/3.
+  // TODO(crbug.com/40282642): Validate that our implementations actually
+  // enforce this constraint, and stop trimming values here.
+  const size_t status_line_len = raw_headers_.find('\0') + 1;
+  FillParsed([&](base::span<ParsedHeader> out) {
+    return rs::index_built_headers(RustBytes(raw_headers_), status_line_len,
+                                   colons.data(), colons.size(), RustOut(out));
+  });
 
   DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 2]);
   DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 1]);
@@ -454,125 +362,55 @@ void HttpResponseHeaders::Update(const HttpResponseHeaders& new_headers) {
   DCHECK(new_headers.response_code() == HTTP_NOT_MODIFIED ||
          new_headers.response_code() == HTTP_PARTIAL_CONTENT);
 
-  // Copy up to the null byte.  This just copies the status line.
-  std::string new_raw_headers(raw_headers_.c_str());
-  new_raw_headers.push_back('\0');
-
-  HeaderSet updated_headers;
-
-  // NOTE: we write the new headers then the old headers for convenience.  The
-  // order should not matter.
-
-  // Figure out which headers we want to take from new_headers:
-  for (size_t i = 0; i < new_headers.parsed_.size(); ++i) {
-    const HeaderList& new_parsed = new_headers.parsed_;
-
-    DCHECK(!new_parsed[i].is_continuation());
-
-    // Locate the start of the next header.
-    size_t k = i;
-    while (++k < new_parsed.size() && new_parsed[k].is_continuation()) {}
-    --k;
-
-    auto name = new_headers.header_name(new_parsed[i]);
-    if (ShouldUpdateHeader(name)) {
-      std::string name_lower = base::ToLowerASCII(name);
-      updated_headers.insert(name_lower);
-
-      // Preserve this header line in the merged result, making sure there is
-      // a null after the value.
-      new_raw_headers.append(new_headers.subrange(new_parsed[i].name_begin,
-                                                  new_parsed[k].value_end));
-      new_raw_headers.push_back('\0');
-    }
-
-    i = k;
-  }
-
-  // Now, build the new raw headers.
-  MergeWithHeaders(std::move(new_raw_headers), updated_headers);
-}
-
-void HttpResponseHeaders::MergeWithHeaders(std::string raw_headers,
-                                           const HeaderSet& headers_to_remove) {
-  for (size_t i = 0; i < parsed_.size(); ++i) {
-    DCHECK(!parsed_[i].is_continuation());
-
-    // Locate the start of the next header.
-    size_t k = i;
-    while (++k < parsed_.size() && parsed_[k].is_continuation()) {}
-    --k;
-
-    std::string name = base::ToLowerASCII(header_name(parsed_[i]));
-    if (!headers_to_remove.contains(name)) {
-      // It's ok to preserve this header in the final result.
-      raw_headers.append(subrange(parsed_[i].name_begin, parsed_[k].value_end));
-      raw_headers.push_back('\0');
-    }
-
-    i = k;
-  }
-  raw_headers.push_back('\0');
-
-  // Make this object hold the new data.
-  raw_headers_.clear();
-  parsed_.clear();
-  Parse(raw_headers);
+  // Keep our status line, take the headers from `new_headers` that should be
+  // updated, then keep our headers that were not updated. The order should
+  // not matter.
+  const rs::Headers old_headers = RustHeaders(raw_headers_, parsed_);
+  const rs::Headers updates =
+      RustHeaders(new_headers.raw_headers_, new_headers.parsed_);
+  const size_t size = rs::merge_update(old_headers, updates, {});
+  std::string merged(size, '\0');
+  CHECK_EQ(size, rs::merge_update(old_headers, updates, RustOut(merged)));
+  AdoptAndReindex(std::move(merged));
 }
 
 void HttpResponseHeaders::RemoveHeader(std::string_view name) {
-  // Copy up to the null byte.  This just copies the status line.
-  std::string new_raw_headers(raw_headers_.c_str());
-  new_raw_headers.push_back('\0');
-
-  HeaderSet to_remove;
-  to_remove.insert(base::ToLowerASCII(name));
-  MergeWithHeaders(std::move(new_raw_headers), to_remove);
+  // The block is rewritten in place, so `name` must not point into it.
+  if (PointsInto(name, raw_headers_)) {
+    RemoveHeader(std::string(name));
+    return;
+  }
+  raw_headers_.resize(rs::remove_header_in_place(
+      RustHeaders(raw_headers_, parsed_), RustBytes(name)));
+  Reindex();
 }
 
 void HttpResponseHeaders::RemoveHeaders(
     const std::vector<std::string>& header_names) {
-  // Copy up to the null byte.  This just copies the status line.
-  std::string new_raw_headers(raw_headers_.c_str());
-  new_raw_headers.push_back('\0');
-
-  HeaderSet to_remove;
+  // Each name followed by a NUL. A name containing a NUL can never match,
+  // since header names never do, so it is left out.
+  std::string names;
   for (const auto& header_name : header_names) {
-    to_remove.insert(base::ToLowerASCII(header_name));
+    if (!HasEmbeddedNulls(header_name)) {
+      names.append(header_name);
+      names.push_back('\0');
+    }
   }
-  MergeWithHeaders(std::move(new_raw_headers), to_remove);
+  raw_headers_.resize(rs::remove_headers_in_place(
+      RustHeaders(raw_headers_, parsed_), RustBytes(names)));
+  Reindex();
 }
 
 void HttpResponseHeaders::RemoveHeaderLine(const std::string& name,
                                            const std::string& value) {
-  std::string name_lowercase = base::ToLowerASCII(name);
-
-  std::string new_raw_headers(GetStatusLine());
-  new_raw_headers.push_back('\0');
-
-  new_raw_headers.reserve(raw_headers_.size());
-
-  size_t iter = 0;
-  std::string old_header_name;
-  std::string old_header_value;
-  while (EnumerateHeaderLines(&iter, &old_header_name, &old_header_value)) {
-    std::string old_header_name_lowercase = base::ToLowerASCII(old_header_name);
-    if (name_lowercase == old_header_name_lowercase &&
-        value == old_header_value)
-      continue;
-
-    new_raw_headers.append(old_header_name);
-    new_raw_headers.push_back(':');
-    new_raw_headers.push_back(' ');
-    new_raw_headers.append(old_header_value);
-    new_raw_headers.push_back('\0');
-  }
-  new_raw_headers.push_back('\0');
-
-  // Make this object hold the new data.
-  raw_headers_.clear();
-  parsed_.clear();
-  Parse(new_raw_headers);
+  const rs::Headers headers = RustHeaders(raw_headers_, parsed_);
+  const size_t size = rs::remove_header_line(headers, RustBytes(name),
+                                             RustBytes(value), {});
+  std::string new_raw_headers(size, '\0');
+  CHECK_EQ(size, rs::remove_header_line(headers, RustBytes(name),
+                                        RustBytes(value),
+                                        RustOut(new_raw_headers)));
+  AdoptAndReindex(std::move(new_raw_headers));
 }
 
 void HttpResponseHeaders::AddHeader(std::string_view name,
@@ -580,23 +418,32 @@ void HttpResponseHeaders::AddHeader(std::string_view name,
   DCHECK(HttpUtil::IsValidHeaderName(name));
   DCHECK(HttpUtil::IsValidHeaderValue(value));
 
-  // Don't copy the last null.
-  std::string new_raw_headers(raw_headers_, 0, raw_headers_.size() - 1);
-  new_raw_headers.append(name.begin(), name.end());
-  new_raw_headers.append(": ");
-  new_raw_headers.append(value.begin(), value.end());
-  new_raw_headers.push_back('\0');
-  new_raw_headers.push_back('\0');
+  // Appending may reallocate the block, so `name` and `value` must not point
+  // into it.
+  if (PointsInto(name, raw_headers_) || PointsInto(value, raw_headers_)) {
+    AddHeader(std::string(name), std::string(value));
+    return;
+  }
 
-  // Make this object hold the new data.
-  raw_headers_.clear();
-  parsed_.clear();
-  Parse(new_raw_headers);
+  // Replace the final NUL with "name: value\0\0", in place.
+  raw_headers_.reserve(raw_headers_.size() + name.size() + value.size() + 3);
+  raw_headers_.pop_back();
+  raw_headers_.append(name);
+  raw_headers_.append(": ");
+  raw_headers_.append(value);
+  raw_headers_.append(std::string_view("\0\0", 2));
+  Reindex();
 }
 
 void HttpResponseHeaders::SetHeader(std::string_view name,
                                     std::string_view value) {
-  RemoveHeader(name);
+  if (PointsInto(name, raw_headers_) || PointsInto(value, raw_headers_)) {
+    SetHeader(std::string(name), std::string(value));
+    return;
+  }
+  // RemoveHeader() without re-indexing, since AddHeader() re-indexes anyway.
+  raw_headers_.resize(rs::remove_header_in_place(
+      RustHeaders(raw_headers_, parsed_), RustBytes(name)));
   AddHeader(name, value);
 }
 
@@ -606,12 +453,18 @@ void HttpResponseHeaders::AddCookie(std::string_view cookie_string) {
 
 void HttpResponseHeaders::ReplaceStatusLine(const std::string& new_status) {
   CheckDoesNotHaveEmbeddedNulls(new_status);
-  // Copy up to the null byte.  This just copies the status line.
-  std::string new_raw_headers(new_status);
+  // Rewrite the headers in place, which drops anything that is not a header,
+  // as before, then parse them after the new status line.
+  raw_headers_.resize(
+      rs::remove_headers_in_place(RustHeaders(raw_headers_, parsed_), {}));
+  const std::string_view headers =
+      std::string_view(raw_headers_).substr(raw_headers_.find('\0') + 1);
+  std::string new_raw_headers;
+  new_raw_headers.reserve(new_status.size() + 1 + headers.size());
+  new_raw_headers.append(new_status);
   new_raw_headers.push_back('\0');
-
-  HeaderSet empty_to_remove;
-  MergeWithHeaders(std::move(new_raw_headers), empty_to_remove);
+  new_raw_headers.append(headers);
+  Parse(new_raw_headers);
 }
 
 void HttpResponseHeaders::UpdateWithNewRange(const HttpByteRange& byte_range,
@@ -641,55 +494,100 @@ void HttpResponseHeaders::UpdateWithNewRange(const HttpByteRange& byte_range,
 }
 
 void HttpResponseHeaders::Parse(std::string_view raw_input) {
-  raw_headers_.reserve(raw_input.size());
-  // TODO(crbug.com/40277776): Call reserve() on `parsed_` with an
-  // appropriate value.
-
-  // ParseStatusLine adds a normalized status line to raw_headers_
-  size_t line_end = raw_input.find('\0');
-  // has_headers = true, if there is any data following the status line.
-  // Used by ParseStatusLine() to decide if a HTTP/0.9 is really a HTTP/1.0.
-  bool has_headers =
+  // The status line is everything up to the first NUL. `has_headers` is true
+  // if there is any data following it; ParseStatusLine() uses it to decide if
+  // an HTTP/0.9 response is really HTTP/1.0.
+  const size_t line_end = raw_input.find('\0');
+  const bool has_headers =
       (line_end != std::string::npos && (line_end + 1) != raw_input.size() &&
        raw_input[line_end + 1] != '\0');
-  ParseStatusLine(raw_input.substr(0, line_end), has_headers);
-  raw_headers_.push_back('\0');  // Terminate status line with a null.
+  const std::string_view line = raw_input.substr(0, line_end);
+  const rs::StatusLine status =
+      rs::parse_status_line(RustBytes(line), has_headers);
+  http_version_ = HttpVersion(status.major, status.minor);
+  response_code_ = status.response_code;
+  const StatusPieces status_pieces(status, line);
 
-  if (line_end == std::string::npos) {
-    raw_headers_.push_back('\0');  // Ensure the headers end with a double null.
-
-    DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 2]);
-    DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 1]);
-    return;
+  const std::string_view rest = line_end == std::string::npos
+                                    ? std::string_view()
+                                    : raw_input.substr(line_end + 1);
+  // The result must end with a double NUL. Count the NULs it already ends
+  // with: those at the end of `rest`, plus the status line's own terminator if
+  // `rest` is all NULs.
+  size_t trailing_nulls = 0;
+  while (trailing_nulls < 2 && trailing_nulls < rest.size() &&
+         rest[rest.size() - 1 - trailing_nulls] == '\0') {
+    ++trailing_nulls;
   }
-
-  // Length of the written status line, including the terminating null byte.
-  size_t status_line_len = raw_headers_.size();
-
-  // Now, we add the rest of the raw headers to `raw_headers_`, and begin
-  // parsing it (to populate our `parsed_` vector).
-  raw_headers_.append(raw_input.substr(line_end + 1));
-
-  // Ensure the headers end with a double null.
-  while (raw_headers_.size() < 2 ||
-         raw_headers_[raw_headers_.size() - 2] != '\0' ||
-         raw_headers_[raw_headers_.size() - 1] != '\0') {
-    raw_headers_.push_back('\0');
+  if (trailing_nulls == rest.size()) {
+    ++trailing_nulls;
   }
+  const size_t padding = trailing_nulls >= 2 ? 0 : 2 - trailing_nulls;
 
-  HttpUtil::HeadersIterator headers(
-      std::string_view(raw_headers_).substr(status_line_len),
-      std::string(1, '\0'));
-  while (headers.GetNext()) {
-    AddHeaderContainingCommas(status_line_len + headers.name_begin(),
-                              status_line_len + headers.name_end(),
-                              status_line_len + headers.values_begin(),
-                              status_line_len + headers.values_end(),
-                              raw_headers_);
-  }
+  // Build the normalized block in one exactly sized allocation, and drop any
+  // previous one.
+  std::string raw_headers;
+  const size_t status_line_len = 8 + status_pieces.size() + 1;
+  raw_headers.reserve(status_line_len + rest.size() + padding);
+  raw_headers.append("HTTP/");
+  raw_headers.push_back(static_cast<char>('0' + status.major));
+  raw_headers.push_back('.');
+  raw_headers.push_back(static_cast<char>('0' + status.minor));
+  status_pieces.WriteTo(
+      [&](std::string_view s) { raw_headers.append(s); },
+      [&](char c) { raw_headers.push_back(c); });
+  raw_headers.push_back('\0');
+  raw_headers.append(rest);
+  raw_headers.append(padding, '\0');
+  raw_headers_ = std::move(raw_headers);
+
+  FillParsed([&](base::span<ParsedHeader> out) {
+    return rs::index_headers(RustBytes(raw_headers_), status_line_len,
+                             RustOut(out));
+  });
 
   DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 2]);
   DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 1]);
+}
+
+void HttpResponseHeaders::Reindex() {
+  const size_t status_line_len = raw_headers_.find('\0') + 1;
+  // Re-parsing a normalized status line gives the same line, except that
+  // HTTP/0.9 is only kept while there are no headers.
+  if (http_version_ == HttpVersion(0, 9) &&
+      raw_headers_[status_line_len] != '\0') {
+    raw_headers_.replace(5, 3, "1.0");
+    http_version_ = HttpVersion(1, 0);
+  }
+  FillParsed([&](base::span<ParsedHeader> out) {
+    return rs::index_headers(RustBytes(raw_headers_), status_line_len,
+                             RustOut(out));
+  });
+  DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 2]);
+  DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 1]);
+}
+
+void HttpResponseHeaders::AdoptAndReindex(std::string raw_headers) {
+  raw_headers_ = std::move(raw_headers);
+  Reindex();
+}
+
+template <typename IndexFn>
+void HttpResponseHeaders::FillParsed(IndexFn index) {
+  // `parsed_` holds 32-bit offsets.
+  CHECK_LE(raw_headers_.size(), std::numeric_limits<uint32_t>::max());
+  // Nearly all responses have fewer header values than this, so they are
+  // indexed once, into the stack, and copied into an exactly sized vector.
+  // Larger ones are indexed a second time, straight into `parsed_`.
+  std::array<ParsedHeader, 64> stack{};
+  const size_t n = index(base::span<ParsedHeader>(stack));
+  if (n <= stack.size()) {
+    parsed_.assign(stack.begin(), stack.begin() + n);
+    return;
+  }
+  HeaderList parsed(n);
+  CHECK_EQ(n, index(base::span<ParsedHeader>(parsed)));
+  parsed_ = std::move(parsed);
 }
 
 std::optional<std::string> HttpResponseHeaders::GetNormalizedHeader(
@@ -697,25 +595,24 @@ std::optional<std::string> HttpResponseHeaders::GetNormalizedHeader(
   // If you hit this assertion, please use EnumerateHeader instead!
   DCHECK(!HttpUtil::IsNonCoalescingHeader(name));
 
-  std::optional<std::string> value;
-  for (size_t i = 0; i < parsed_.size();) {
-    i = FindHeader(i, name);
-    if (i == std::string::npos)
-      break;
-
-    if (value) {
-      value->append(", ");
-    } else {
-      value.emplace();
-    }
-
-    size_t value_begin = parsed_[i].value_begin;
-    size_t value_end = parsed_[i].value_end;
-    while (++i < parsed_.size() && parsed_[i].is_continuation())
-      value_end = parsed_[i].value_end;
-    value->append(subrange(value_begin, value_end));
+  // Most values fit in the stack buffer, so they are joined in one call and
+  // copied into an exactly sized string. Longer ones are joined again,
+  // straight into the result.
+  const rs::Headers headers = RustHeaders(raw_headers_, parsed_);
+  std::array<uint8_t, 256> stack;
+  const size_t size =
+      rs::normalized_header(headers, RustBytes(name), RustOut(stack));
+  if (size == std::numeric_limits<size_t>::max()) {
+    return std::nullopt;
   }
-
+  std::optional<std::string> value;
+  if (size <= stack.size()) {
+    value.emplace(reinterpret_cast<const char*>(stack.data()), size);
+  } else {
+    value.emplace(size, '\0');
+    CHECK_EQ(size, rs::normalized_header(headers, RustBytes(name),
+                                         RustOut(*value)));
+  }
   return value;
 }
 
@@ -751,13 +648,13 @@ bool HttpResponseHeaders::EnumerateHeaderLines(size_t* iter,
   if (i == parsed_.size())
     return false;
 
-  DCHECK(!parsed_[i].is_continuation());
+  DCHECK(!IsContinuation(parsed_[i]));
 
   name->assign(header_name(parsed_[i]));
 
   size_t value_begin = parsed_[i].value_begin;
   size_t value_end = parsed_[i].value_end;
-  while (++i < parsed_.size() && parsed_[i].is_continuation())
+  while (++i < parsed_.size() && IsContinuation(parsed_[i]))
     value_end = parsed_[i].value_end;
 
   value->assign(subrange(value_begin, value_end));
@@ -776,7 +673,7 @@ std::optional<std::string_view> HttpResponseHeaders::EnumerateHeader(
     i = *iter;
     if (i >= parsed_.size()) {
       i = std::string::npos;
-    } else if (!parsed_[i].is_continuation()) {
+    } else if (!IsContinuation(parsed_[i])) {
       i = FindHeader(i, name);
     }
   }
@@ -806,14 +703,9 @@ bool HttpResponseHeaders::HasHeaderValue(std::string_view name,
                                          std::string_view value) const {
   // The value has to be an exact match.  This is important since
   // 'cache-control: no-cache' != 'cache-control: no-cache="foo"'
-  size_t iter = 0;
-  std::optional<std::string_view> temp;
-  while ((temp = EnumerateHeader(&iter, name))) {
-    if (base::EqualsCaseInsensitiveASCII(value, *temp)) {
-      return true;
-    }
-  }
-  return false;
+  return rs::has_header_value(
+      RustHeaders(raw_headers_, parsed_),
+      RustBytes(name), RustBytes(value));
 }
 
 bool HttpResponseHeaders::HasHeader(std::string_view name) const {
@@ -822,120 +714,11 @@ bool HttpResponseHeaders::HasHeader(std::string_view name) const {
 
 HttpResponseHeaders::~HttpResponseHeaders() = default;
 
-// Note: this implementation implicitly assumes that line_end points at a valid
-// sentinel character (such as '\0').
-// static
-HttpVersion HttpResponseHeaders::ParseVersion(std::string_view line) {
-  size_t p = 0;
-
-  // RFC9112 Section 2.3:
-  // HTTP-version  = HTTP-name "/" DIGIT "." DIGIT
-  // HTTP-name     = %s"HTTP"
-
-  if (!base::StartsWith(line, "http", base::CompareCase::INSENSITIVE_ASCII)) {
-    DVLOG(1) << "missing status line";
-    return HttpVersion();
-  }
-
-  p += 4;
-
-  if (p >= line.size() || line[p] != '/') {
-    DVLOG(1) << "missing version";
-    return HttpVersion();
-  }
-
-  size_t dot = line.find('.', p);
-  if (dot == std::string_view::npos || dot + 1 == line.size()) {
-    DVLOG(1) << "malformed version";
-    return HttpVersion();
-  }
-
-  ++p;  // from / to first digit.
-  ++dot;  // from . to second digit.
-
-  if (!(base::IsAsciiDigit(line[p]) && base::IsAsciiDigit(line[dot]))) {
-    DVLOG(1) << "malformed version number";
-    return HttpVersion();
-  }
-
-  uint16_t major = line[p] - '0';
-  uint16_t minor = line[dot] - '0';
-
-  return HttpVersion(major, minor);
-}
-
-// Note: this implementation implicitly assumes that line_end points at a valid
-// sentinel character (such as '\0').
-void HttpResponseHeaders::ParseStatusLine(std::string_view line,
-                                          bool has_headers) {
-  // Extract the version number
-  HttpVersion parsed_http_version = ParseVersion(line);
-
-  // Clamp the version number to one of: {0.9, 1.0, 1.1, 2.0}
-  if (parsed_http_version == HttpVersion(0, 9) && !has_headers) {
-    http_version_ = HttpVersion(0, 9);
-    raw_headers_ = "HTTP/0.9";
-  } else if (parsed_http_version == HttpVersion(2, 0)) {
-    http_version_ = HttpVersion(2, 0);
-    raw_headers_ = "HTTP/2.0";
-  } else if (parsed_http_version >= HttpVersion(1, 1)) {
-    http_version_ = HttpVersion(1, 1);
-    raw_headers_ = "HTTP/1.1";
-  } else {
-    // Treat everything else like HTTP 1.0
-    http_version_ = HttpVersion(1, 0);
-    raw_headers_ = "HTTP/1.0";
-  }
-  if (parsed_http_version != http_version_) {
-    DVLOG(1) << "assuming HTTP/" << http_version_.major_value() << "."
-             << http_version_.minor_value();
-  }
-
-  // TODO(eroman): this doesn't make sense if ParseVersion failed.
-  size_t space = line.find(' ');
-
-  if (space == std::string_view::npos) {
-    DVLOG(1) << "missing response status; assuming 200 OK";
-    raw_headers_.append(" 200 OK");
-    response_code_ = HTTP_OK;
-    return;
-  }
-
-  response_code_ = ParseStatus(line.substr(space + 1), raw_headers_);
-}
-
 size_t HttpResponseHeaders::FindHeader(size_t from,
                                        std::string_view search) const {
-  for (size_t i = from; i < parsed_.size(); ++i) {
-    const ParsedHeader& parsed = parsed_[i];
-    if (parsed.is_continuation() ||
-        parsed.name_end - parsed.name_begin != search.size()) {
-      continue;
-    }
-    auto name = header_name(parsed);
-    if (base::EqualsCaseInsensitiveASCII(search, name)) {
-      return i;
-    }
-  }
-
-  return std::string::npos;
-}
-
-std::optional<base::TimeDelta> HttpResponseHeaders::ParseSeconds(
-    std::string_view value) const {
-  // 1*DIGIT with leading and trailing spaces, as described at
-  // https://datatracker.ietf.org/doc/html/rfc7234#section-1.2.1.
-  value = base::TrimString(value, " ", base::TRIM_ALL);
-  if (value.empty() || !std::ranges::all_of(value, absl::ascii_isdigit)) {
-    return std::nullopt;
-  }
-  int64_t seconds = 0;
-  base::StringToInt64(value, &seconds);
-  // We ignore the return value because we've already checked the input
-  // string. For the overflow case we use
-  // base::TimeDelta::FiniteMax().InSeconds().
-  seconds = std::min(seconds, base::TimeDelta::FiniteMax().InSeconds());
-  return base::Seconds(seconds);
+  return rs::find_header(
+      RustHeaders(raw_headers_, parsed_), from,
+      RustBytes(search));
 }
 
 std::string_view HttpResponseHeaders::subrange(size_t begin, size_t end) const {
@@ -945,65 +728,12 @@ std::string_view HttpResponseHeaders::subrange(size_t begin, size_t end) const {
 std::vector<uint8_t> HttpResponseHeaders::Serialize(
     PersistOptions options) const {
   CHECK(options != PERSIST_RAW);
-
-  HeaderSet filter_headers;
-
-  // Construct set of headers to filter out based on options.
-  if ((options & PERSIST_SANS_NON_CACHEABLE) == PERSIST_SANS_NON_CACHEABLE) {
-    AddNonCacheableHeaders(&filter_headers);
-  }
-
-  if ((options & PERSIST_SANS_COOKIES) == PERSIST_SANS_COOKIES) {
-    AddCookieHeaders(&filter_headers);
-  }
-
-  if ((options & PERSIST_SANS_CHALLENGES) == PERSIST_SANS_CHALLENGES) {
-    AddChallengeHeaders(&filter_headers);
-  }
-
-  if ((options & PERSIST_SANS_HOP_BY_HOP) == PERSIST_SANS_HOP_BY_HOP) {
-    AddHopByHopHeaders(&filter_headers);
-  }
-
-  if ((options & PERSIST_SANS_RANGES) == PERSIST_SANS_RANGES) {
-    AddHopContentRangeHeaders(&filter_headers);
-  }
-
-  if ((options & PERSIST_SANS_SECURITY_STATE) == PERSIST_SANS_SECURITY_STATE) {
-    AddSecurityStateHeaders(&filter_headers);
-  }
-
-  std::vector<uint8_t> blob;
-  blob.reserve(raw_headers_.size());
-
-  // This copies the status line w/ terminator null.
-  // Note raw_headers_ has embedded nulls instead of \n,
-  // so this just copies the first header line.
-  blob.append_range(base::as_byte_span(
-      std::string_view(raw_headers_).substr(0, raw_headers_.find('\0'))));
-  blob.push_back('\0');
-
-  for (size_t i = 0; i < parsed_.size(); ++i) {
-    DCHECK(!parsed_[i].is_continuation());
-
-    // Locate the start of the next header.
-    size_t k = i;
-    while (++k < parsed_.size() && parsed_[k].is_continuation()) {
-    }
-    --k;
-
-    std::string header = base::ToLowerASCII(header_name(parsed_[i]));
-    if (!filter_headers.contains(header)) {
-      // Make sure there is a null after the value.
-      blob.append_range(base::as_byte_span(
-          subrange(parsed_[i].name_begin, parsed_[k].value_end)));
-      blob.push_back('\0');
-    }
-
-    i = k;
-  }
-  blob.push_back('\0');
-
+  // The result is the status line and a subset of the headers, so it is
+  // never longer than `raw_headers_`.
+  std::vector<uint8_t> blob(raw_headers_.size());
+  blob.resize(rs::serialize(
+      RustHeaders(raw_headers_, parsed_), options,
+      RustOut(base::span<uint8_t>(blob))));
   return blob;
 }
 
@@ -1020,122 +750,13 @@ std::string_view HttpResponseHeaders::header_value(
 std::optional<base::TimeDelta>
 HttpResponseHeaders::GetCacheControlHeaderValueForTesting(
     const std::string_view directive) const {
-  for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    const std::optional<std::string_view> directive_value = base::RemovePrefix(
-        *value, directive, base::CompareCase::INSENSITIVE_ASCII);
-    if (directive_value.has_value()) {
-      const auto delta = ParseSeconds(*directive_value);
-      if (delta.has_value()) {
-        return delta;
-      }
-    }
+  const int64_t seconds = rs::cache_control_seconds(
+      RustHeaders(raw_headers_, parsed_),
+      RustBytes(directive));
+  if (seconds < 0) {
+    return std::nullopt;
   }
-  return std::nullopt;
-}
-
-void HttpResponseHeaders::AddHeaderContainingCommas(
-    size_t name_begin,
-    size_t name_end,
-    size_t values_begin,
-    size_t values_end,
-    std::string_view raw_headers) {
-  // If the header can be coalesced, then we should split it up.
-  if (values_begin == values_end ||
-      HttpUtil::IsNonCoalescingHeader(
-          raw_headers.substr(name_begin, name_end - name_begin))) {
-    AddHeaderNotContainingCommas(name_begin, name_end, values_begin,
-                                 values_end);
-  } else {
-    std::string_view values =
-        raw_headers.substr(values_begin, values_end - values_begin);
-    HttpUtil::ValuesIterator it(values, ',', /*ignore_empty_values=*/false);
-    while (it.GetNext()) {
-      // Calculate offsets of each value in [values_begin, values_end], relative
-      // to the start of `raw_headers_`.
-      size_t value_begin = values_begin + it.value_begin();
-      size_t value_end = values_begin + it.value_end();
-
-      AddHeaderNotContainingCommas(name_begin, name_end, value_begin,
-                                   value_end);
-      // clobber these so that subsequent values are treated as continuations
-      name_begin = name_end = values_end;
-    }
-  }
-}
-
-void HttpResponseHeaders::AddHeaderNotContainingCommas(size_t name_begin,
-                                                       size_t name_end,
-                                                       size_t value_begin,
-                                                       size_t value_end) {
-  parsed_.push_back({name_begin, name_end, value_begin, value_end});
-}
-
-void HttpResponseHeaders::AddNonCacheableHeaders(HeaderSet* result) const {
-  // Add server specified transients.  Any 'cache-control: no-cache="foo,bar"'
-  // headers present in the response specify additional headers that we should
-  // not store in the cache.
-  const char kPrefix[] = "no-cache=\"";
-  const size_t kPrefixLen = sizeof(kPrefix) - 1;
-
-  std::optional<std::string_view> value;
-  size_t iter = 0;
-  while ((value = EnumerateHeader(&iter, kCacheControl))) {
-    // If the value is smaller than the prefix and a terminal quote, skip
-    // it.
-    if (value->size() <= kPrefixLen ||
-        value->compare(0, kPrefixLen, kPrefix) != 0) {
-      continue;
-    }
-    // if it doesn't end with a quote, then treat as malformed
-    if (value->back() != '\"') {
-      continue;
-    }
-
-    // process the value as a comma-separated list of items. Each
-    // item can be wrapped by linear white space.
-
-    // Remove the prefix and close quote.
-    std::string_view remaining =
-        value->substr(kPrefixLen, value->size() - kPrefixLen - 1);
-    // Use base::KEEP_WHITESPACE despite trimming each item so can use the HTTP
-    // definition of whitespace.
-    std::vector<std::string_view> items = base::SplitStringPiece(
-        remaining, /*separators=*/",", base::KEEP_WHITESPACE,
-        base::SPLIT_WANT_NONEMPTY);
-    for (std::string_view item : items) {
-      // Trim off leading and trailing whitespace in this item.
-      item = HttpUtil::TrimLWS(item);
-
-      // If the header is not empty, lowercase and insert into set.
-      if (!item.empty()) {
-        result->insert(base::ToLowerASCII(item));
-      }
-    }
-  }
-}
-
-void HttpResponseHeaders::AddHopByHopHeaders(HeaderSet* result) {
-  for (const auto* header : kHopByHopResponseHeaders)
-    result->insert(std::string(header));
-}
-
-void HttpResponseHeaders::AddCookieHeaders(HeaderSet* result) {
-  for (const auto* header : kCookieResponseHeaders)
-    result->insert(std::string(header));
-}
-
-void HttpResponseHeaders::AddChallengeHeaders(HeaderSet* result) {
-  for (const auto* header : kChallengeResponseHeaders)
-    result->insert(std::string(header));
-}
-
-void HttpResponseHeaders::AddHopContentRangeHeaders(HeaderSet* result) {
-  result->insert(kContentRange);
-}
-
-void HttpResponseHeaders::AddSecurityStateHeaders(HeaderSet* result) {
-  for (const auto* header : kSecurityStateHeaders)
-    result->insert(std::string(header));
+  return base::Seconds(seconds);
 }
 
 void HttpResponseHeaders::GetMimeTypeAndCharset(std::string* mime_type,
@@ -1278,41 +899,6 @@ ValidationType HttpResponseHeaders::RequiresValidation(
   return VALIDATION_SYNCHRONOUS;
 }
 
-bool HttpResponseHeaders::HasCacheRestriction() const {
-  for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    if (base::EqualsCaseInsensitiveASCII(*value, kNoCache) ||
-        base::EqualsCaseInsensitiveASCII(*value, kNoStore)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-HttpResponseHeaders::CacheControlFreshnessDirectives
-HttpResponseHeaders::ParseCacheControlDirectivesForFreshness() const {
-  CacheControlFreshnessDirectives directives;
-  for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    // Result of calling base::RemovePrefix() for values that have prefixes.
-    // nullopt if the prefix that is searched for is not present.
-    std::optional<std::string_view> with_prefix_removed;
-    if (base::EqualsCaseInsensitiveASCII(*value, kImmutable)) {
-      directives.immutable = true;
-    } else if (base::EqualsCaseInsensitiveASCII(*value, kMustRevalidate)) {
-      directives.must_revalidate = true;
-    } else if (!directives.max_age &&
-               (with_prefix_removed = base::RemovePrefix(
-                    *value, kMaxAge, base::CompareCase::INSENSITIVE_ASCII))) {
-      directives.max_age = ParseSeconds(*with_prefix_removed);
-    } else if (!directives.stale_while_revalidate &&
-               (with_prefix_removed =
-                    base::RemovePrefix(*value, kStaleWhileRevalidate,
-                                       base::CompareCase::INSENSITIVE_ASCII))) {
-      directives.stale_while_revalidate = ParseSeconds(*with_prefix_removed);
-    }
-  }
-  return directives;
-}
-
 // From RFC 2616 section 13.2.4:
 //
 // The max-age directive takes priority over Expires, so if max-age is present
@@ -1347,28 +933,29 @@ HttpResponseHeaders::GetFreshnessLifetimes(Time response_time) const {
   // TODO(crbug.com/41253661): Override LOAD_VALIDATE_CACHE load flag when
   // immutable.
 
-  if (HasCacheRestriction()) {
+  const rs::CacheControl cache_control = rs::cache_control(
+      RustHeaders(raw_headers_, parsed_));
+  if (cache_control.has_restriction) {
     return lifetimes;
   }
 
-  auto [immutable, must_revalidate, max_age, stale_while_revalidate] =
-      ParseCacheControlDirectivesForFreshness();
-  if (HasHeaderValue("pragma", "no-cache") &&
-      (!immutable ||
+  const bool must_revalidate = cache_control.must_revalidate;
+  if (cache_control.pragma_no_cache &&
+      (!cache_control.immutable ||
        !base::FeatureList::IsEnabled(features::kCacheControlImmutable))) {
     return lifetimes;
   }
   // Cache-Control directive must_revalidate overrides stale-while-revalidate.
-  lifetimes.staleness =
-      must_revalidate ? base::TimeDelta()
-                      : stale_while_revalidate.value_or(base::TimeDelta());
+  if (!must_revalidate && cache_control.stale_while_revalidate >= 0) {
+    lifetimes.staleness = base::Seconds(cache_control.stale_while_revalidate);
+  }
 
   // NOTE: "Cache-Control: max-age" overrides Expires, so we only check the
   // Expires header after checking for max-age in GetFreshnessLifetimes.  This
   // is important since "Expires: <date in the past>" means not fresh, but
   // it should not trump a max-age value.
-  if (max_age) {
-    lifetimes.freshness = max_age.value();
+  if (cache_control.max_age >= 0) {
+    lifetimes.freshness = base::Seconds(cache_control.max_age);
     return lifetimes;
   }
 
@@ -1519,20 +1106,13 @@ std::optional<base::TimeDelta> HttpResponseHeaders::GetAgeValue() const {
     return std::nullopt;
   }
 
-  // Parse the delta-seconds as 1*DIGIT.
-  uint32_t seconds;
-  ParseIntError error;
-  if (!ParseUint32(*value, ParseIntFormat::NON_NEGATIVE, &seconds, &error)) {
-    if (error == ParseIntError::FAILED_OVERFLOW) {
-      // If the Age value cannot fit in a uint32_t, saturate it to a maximum
-      // value. This is similar to what RFC 2616 says in section 14.6 for how
-      // caches should transmit values that overflow.
-      seconds = std::numeric_limits<decltype(seconds)>::max();
-    } else {
-      return std::nullopt;
-    }
+  // Parse the delta-seconds as 1*DIGIT, saturating at UINT32_MAX. This is
+  // similar to what RFC 2616 says in section 14.6 for how caches should
+  // transmit values that overflow.
+  const int64_t seconds = rs::parse_age(RustBytes(*value));
+  if (seconds < 0) {
+    return std::nullopt;
   }
-
   return base::Seconds(seconds);
 }
 
@@ -1598,30 +1178,18 @@ bool HttpResponseHeaders::IsKeepAlive() const {
   // NOTE: It is perhaps risky to assume that a Proxy-Connection header is
   // meaningful when we don't know that this response was from a proxy, but
   // Mozilla also does this, so we'll do the same.
-  static const char* const kConnectionHeaders[] = {"connection",
-                                                   "proxy-connection"};
-  struct KeepAliveToken {
-    const char* const token;
-    bool keep_alive;
-  };
-  static const KeepAliveToken kKeepAliveTokens[] = {{"keep-alive", true},
-                                                    {"close", false}};
-
-  if (http_version_ < HttpVersion(1, 0))
+  if (http_version_ < HttpVersion(1, 0)) {
     return false;
-
-  for (const char* header : kConnectionHeaders) {
-    size_t iterator = 0;
-    std::optional<std::string_view> token;
-    while ((token = EnumerateHeader(&iterator, header))) {
-      for (const KeepAliveToken& keep_alive_token : kKeepAliveTokens) {
-        if (base::EqualsCaseInsensitiveASCII(*token, keep_alive_token.token)) {
-          return keep_alive_token.keep_alive;
-        }
-      }
-    }
   }
-  return http_version_ != HttpVersion(1, 0);
+  switch (rs::connection_keep_alive(
+      RustHeaders(raw_headers_, parsed_))) {
+    case 1:
+      return true;
+    case 2:
+      return false;
+    default:
+      return http_version_ != HttpVersion(1, 0);
+  }
 }
 
 bool HttpResponseHeaders::HasStrongValidators() const {
@@ -1652,20 +1220,15 @@ std::optional<int64_t> HttpResponseHeaders::GetInt64HeaderValue(
     std::string_view header) const {
   size_t iter = 0;
   std::optional<std::string_view> value = EnumerateHeader(&iter, header);
-  if (!value || value->empty()) {
+  if (!value) {
     return std::nullopt;
   }
-
-  if ((*value)[0] == '+') {
+  // Digits, optionally after a '-' (so "-0" is accepted), as
+  // base::StringToInt64() parses them; never negative.
+  const int64_t result = rs::parse_non_negative_int64(RustBytes(*value));
+  if (result < 0) {
     return std::nullopt;
   }
-
-  int64_t result;
-  bool ok = base::StringToInt64(*value, &result);
-  if (!ok || result < 0) {
-    return std::nullopt;
-  }
-
   return result;
 }
 
@@ -1709,11 +1272,7 @@ bool HttpResponseHeaders::IsChunkEncoded() const {
 }
 
 bool HttpResponseHeaders::IsCookieResponseHeader(std::string_view name) {
-  for (const char* cookie_header : kCookieResponseHeaders) {
-    if (base::EqualsCaseInsensitiveASCII(cookie_header, name))
-      return true;
-  }
-  return false;
+  return rs::is_cookie_response_header(RustBytes(name));
 }
 
 void HttpResponseHeaders::WriteIntoTrace(perfetto::TracedValue context) const {
